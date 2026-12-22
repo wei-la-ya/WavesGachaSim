@@ -39,12 +39,12 @@ def _pool_short_name(pool: dict) -> str:
 
 
 def _build_switch_pool_buttons(char_pools: list, weapon_pools: list) -> list:
-    # 编号须与选池图一致：角色池从 1 起，武器池独立从 1 起
+    # 按钮文字只显示卡池名，命令里的编号仍与选池图一致（角色池从 1 起，武器池独立从 1 起）
     buttons: list[GachaSimButton] = []
     for idx, pool in enumerate(char_pools, 1):
-        buttons.append(GachaSimButton(f"{idx}·{_pool_short_name(pool)}", f"切换卡池 {idx}"))
+        buttons.append(GachaSimButton(_pool_short_name(pool), f"切换卡池 {idx}"))
     for idx, pool in enumerate(weapon_pools, 1):
-        buttons.append(GachaSimButton(f"武{idx}·{_pool_short_name(pool)}", f"切换武器卡池 {idx}"))
+        buttons.append(GachaSimButton(_pool_short_name(pool), f"切换武器卡池 {idx}"))
     return buttons
 
 
