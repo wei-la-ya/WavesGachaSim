@@ -1,12 +1,19 @@
 """鸣潮抽卡模拟器 - 渲染抽卡结果图片"""
+import asyncio
 import base64
+import hashlib
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 from gsuid_core.data_store import get_res_path
 from gsuid_core.logger import logger
+from gsuid_core.pool import to_thread
+from gsuid_core.utils.fonts.fonts import core_font
+from gsuid_core.utils.image.convert import convert_img
 
 from .gacha_sim_config import GachaSimConfig
 
@@ -540,6 +547,410 @@ def format_text_result(
     return "\n".join(lines)
 
 
+_PS_W = 1440
+_PS_MARGIN_X = 56
+_PS_COLS = 3
+_PS_GAP_X = 28
+_PS_GAP_Y = 26
+_PS_CARD_W = (_PS_W - _PS_MARGIN_X * 2 - _PS_GAP_X * (_PS_COLS - 1)) // _PS_COLS
+_PS_COVER_W = _PS_CARD_W - 4
+_PS_COVER_H = _PS_COVER_W * 9 // 16
+_PS_CARD_H = _PS_COVER_H + 154
+
+_PS_BG_TOP = (248, 243, 233)
+_PS_BG_BOTTOM = (238, 229, 212)
+_PS_CARD_BG = (255, 253, 248)
+_PS_BORDER = (224, 212, 190)
+_PS_GOLD = (184, 147, 75)
+_PS_GOLD_DEEP = (142, 105, 44)
+_PS_INK = (46, 40, 32)
+_PS_SUB = (110, 99, 84)
+_PS_MUTED = (146, 133, 113)
+
+
+@dataclass(frozen=True)
+class _PoolSelectCard:
+    index: int
+    pool_id: str
+    name: str
+    up5_names: str
+    time_range: str
+    pic: str
+
+
+def _clean_pool_title(raw_name: str) -> str:
+    parts = [part.strip() for part in raw_name.split(" · ") if part.strip()]
+    if len(parts) == 2 and parts[0] == parts[1]:
+        return parts[0]
+    return raw_name.strip() or "未知卡池"
+
+
+def _build_pool_select_cards(
+    pools: List[Dict[str, Any]],
+    start_idx: int,
+) -> List[_PoolSelectCard]:
+    cards: List[_PoolSelectCard] = []
+    for idx, p in enumerate(pools, start_idx):
+        up5_names = "、".join(item["name"] for item in p.get("up", {}).get("5star", []) if item.get("name"))
+        start_time = p.get("startTime", "")
+        end_time = p.get("endTime", "")
+        time_range = ""
+        if start_time and end_time:
+            start_date = start_time.split(" ")[0]
+            end_date = end_time.split(" ")[0]
+            time_range = f"{start_date} ~ {end_date}"
+        cards.append(
+            _PoolSelectCard(
+                index=idx,
+                pool_id=str(p.get("id", "")),
+                name=_clean_pool_title(str(p.get("name", ""))),
+                up5_names=up5_names,
+                time_range=time_range,
+                pic=str(p.get("pic", "")),
+            )
+        )
+    return cards
+
+
+async def _prepare_pool_cover_files(pic_urls: List[str]) -> Dict[str, Path]:
+    from .pool_manager import POOL_PIC_CACHE_DIR
+
+    found: Dict[str, Path] = {}
+    missing: List[tuple[str, Path]] = []
+    for url in dict.fromkeys(pic_urls):
+        if not url.startswith(("http://", "https://")):
+            continue
+        url_hash = hashlib.md5(url.encode()).hexdigest()
+        ext = Path(url.split("?", 1)[0]).suffix or ".jpg"
+        cache_path = POOL_PIC_CACHE_DIR / f"{url_hash}{ext}"
+        if cache_path.exists():
+            found[url] = cache_path
+            continue
+        cached = next(POOL_PIC_CACHE_DIR.glob(f"{url_hash}.*"), None)
+        if cached is not None:
+            found[url] = cached
+        else:
+            missing.append((url, cache_path))
+
+    if missing:
+        sem = asyncio.Semaphore(6)
+
+        async def _download(client: httpx.AsyncClient, url: str, path: Path) -> None:
+            async with sem:
+                try:
+                    resp = await client.get(url)
+                    if resp.status_code == 200 and resp.content:
+                        path.write_bytes(resp.content)
+                        found[url] = path
+                    else:
+                        logger.warning(f"[模拟抽卡] 下载封面失败 {url}: HTTP {resp.status_code}")
+                except (httpx.HTTPError, OSError) as e:
+                    logger.warning(f"[模拟抽卡] 下载封面异常 {url}: {e}")
+
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            await asyncio.gather(*(_download(client, u, p) for u, p in missing))
+
+    return found
+
+
+def _ellipsis_text(text: str, font: ImageFont.FreeTypeFont, max_width: float) -> str:
+    if font.getlength(text) <= max_width:
+        return text
+    result = text
+    while result and font.getlength(result + "…") > max_width:
+        result = result[:-1]
+    return result + "…"
+
+
+def _make_vertical_gradient(w: int, h: int, top: tuple[int, int, int], bottom: tuple[int, int, int]) -> Image.Image:
+    strip = Image.new("RGB", (1, h))
+    for y in range(h):
+        t = y / max(1, h - 1)
+        strip.putpixel(
+            (0, y),
+            tuple(round(a + (b - a) * t) for a, b in zip(top, bottom)),
+        )
+    return strip.resize((w, h), Image.Resampling.BILINEAR)
+
+
+def _top_rounded_mask(w: int, h: int, radius: int) -> Image.Image:
+    mask = Image.new("L", (w, h), 0)
+    d = ImageDraw.Draw(mask)
+    d.rounded_rectangle((0, 0, w - 1, h - 1), radius=radius, fill=255)
+    d.rectangle((0, radius, w - 1, h - 1), fill=255)
+    return mask
+
+
+def _draw_diamond(draw: ImageDraw.ImageDraw, cx: float, cy: float, r: float, color: tuple[int, ...]) -> None:
+    draw.polygon([(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)], fill=color)
+
+
+def _draw_sparkle(draw: ImageDraw.ImageDraw, cx: float, cy: float, r: float, color: tuple[int, ...]) -> None:
+    inner = r * 0.32
+    draw.polygon(
+        [
+            (cx, cy - r),
+            (cx + inner, cy - inner),
+            (cx + r, cy),
+            (cx + inner, cy + inner),
+            (cx, cy + r),
+            (cx - inner, cy + inner),
+            (cx - r, cy),
+            (cx - inner, cy - inner),
+        ],
+        fill=color,
+    )
+
+
+def _make_cover_placeholder(w: int, h: int, label: str) -> Image.Image:
+    cover = _make_vertical_gradient(w, h, (232, 222, 201), (218, 204, 176))
+    d = ImageDraw.Draw(cover)
+    _draw_sparkle(d, w / 2, h / 2 - 26, 28, (174, 144, 92))
+    font = core_font(22, 630)
+    d.text((w / 2, h / 2 + 34), _ellipsis_text(label, font, w - 40), font=font, fill=(138, 112, 68), anchor="mm")
+    return cover
+
+
+def _load_pool_cover(pic: str, cover_files: Dict[str, Path], label: str) -> Image.Image:
+    fp = cover_files.get(pic)
+    if fp is not None and fp.exists():
+        try:
+            with Image.open(fp) as im:
+                rgb = im.convert("RGB")
+            return ImageOps.fit(
+                rgb,
+                (_PS_COVER_W, _PS_COVER_H),
+                method=Image.Resampling.LANCZOS,
+                centering=(0.5, 0.35),
+            )
+        except (OSError, ValueError) as e:
+            logger.warning(f"[模拟抽卡] 封面读取失败 {fp}: {e}")
+    return _make_cover_placeholder(_PS_COVER_W, _PS_COVER_H, label)
+
+
+def _draw_pool_card(
+    canvas: Image.Image,
+    card: _PoolSelectCard,
+    cover: Image.Image,
+    pos: tuple[int, int],
+    selected: bool,
+) -> None:
+    x, y = pos
+    cw, ch = _PS_CARD_W, _PS_CARD_H
+    radius = 16
+
+    shadow_pad = 24
+    shadow_tile = Image.new("RGBA", (cw + shadow_pad * 2, ch + shadow_pad * 2), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow_tile)
+    sd.rounded_rectangle(
+        (shadow_pad, shadow_pad + 4, shadow_pad + cw, shadow_pad + ch + 4),
+        radius=radius,
+        fill=(128, 96, 48, 46 if selected else 28),
+    )
+    shadow_tile = shadow_tile.filter(ImageFilter.GaussianBlur(9))
+    canvas.alpha_composite(shadow_tile, (x - shadow_pad, y - shadow_pad))
+
+    card_img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    cd = ImageDraw.Draw(card_img)
+    cd.rounded_rectangle((0, 0, cw - 1, ch - 1), radius=radius, fill=_PS_CARD_BG)
+    card_img.paste(cover.convert("RGBA"), (2, 2), _top_rounded_mask(_PS_COVER_W, _PS_COVER_H, radius - 2))
+
+    # 编号角标
+    badge_text = str(card.index)
+    badge_font = core_font(20, 700)
+    badge_w = max(42, round(badge_font.getlength(badge_text)) + 22)
+    overlay = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    od.rounded_rectangle((14, 14, 14 + badge_w, 48), radius=8, fill=(32, 27, 21, 205))
+    od.text((14 + badge_w / 2, 31), badge_text, font=badge_font, fill=(248, 240, 222), anchor="mm")
+
+    if selected:
+        sel_font = core_font(18, 700)
+        sel_text = "当前"
+        sel_w = round(sel_font.getlength(sel_text)) + 28
+        od.rounded_rectangle((cw - 14 - sel_w, 14, cw - 14, 48), radius=17, fill=(*_PS_GOLD, 255))
+        od.text((cw - 14 - sel_w / 2, 31), sel_text, font=sel_font, fill=(255, 253, 248), anchor="mm")
+
+    card_img.alpha_composite(overlay)
+
+    cd = ImageDraw.Draw(card_img)
+    border_w = 3 if selected else 2
+    cd.rounded_rectangle(
+        (0, 0, cw - 1, ch - 1),
+        radius=radius,
+        outline=_PS_GOLD if selected else _PS_BORDER,
+        width=border_w,
+    )
+
+    pad_x = 20
+    name_y = _PS_COVER_H + 38
+    up_y = _PS_COVER_H + 84
+    time_y = _PS_COVER_H + 126
+    max_text_w = cw - pad_x * 2
+
+    name_font = core_font(25, 630)
+    cd.text(
+        (pad_x, name_y),
+        _ellipsis_text(card.name, name_font, max_text_w),
+        font=name_font,
+        fill=_PS_INK,
+        anchor="lm",
+    )
+
+    if card.up5_names:
+        pill_font = core_font(15, 700)
+        pill_w = 42
+        pill_h = 26
+        cd.rounded_rectangle(
+            (pad_x, up_y - pill_h / 2, pad_x + pill_w, up_y + pill_h / 2),
+            radius=6,
+            fill=(243, 231, 205),
+        )
+        cd.text((pad_x + pill_w / 2, up_y), "UP", font=pill_font, fill=_PS_GOLD_DEEP, anchor="mm")
+        up_font = core_font(20, 500)
+        up_x = pad_x + pill_w + 10
+        cd.text(
+            (up_x, up_y),
+            _ellipsis_text(card.up5_names, up_font, max_text_w - pill_w - 10),
+            font=up_font,
+            fill=(88, 76, 60),
+            anchor="lm",
+        )
+
+    clock_x = pad_x + 9
+    clock_color = (166, 150, 122)
+    cd.ellipse((clock_x - 8, time_y - 8, clock_x + 8, time_y + 8), outline=clock_color, width=2)
+    cd.line((clock_x, time_y, clock_x, time_y - 4), fill=clock_color, width=2)
+    cd.line((clock_x, time_y, clock_x + 4, time_y + 2), fill=clock_color, width=2)
+    if card.time_range:
+        cd.text(
+            (clock_x + 16, time_y),
+            card.time_range,
+            font=core_font(18, 400),
+            fill=_PS_MUTED,
+            anchor="lm",
+        )
+
+    canvas.alpha_composite(card_img, (x, y))
+
+
+def _draw_section_header(
+    draw: ImageDraw.ImageDraw,
+    y: int,
+    title: str,
+    count: int,
+    cmd: str,
+) -> None:
+    cy = y + 20
+    draw.rounded_rectangle((_PS_MARGIN_X, cy - 15, _PS_MARGIN_X + 6, cy + 15), radius=3, fill=_PS_GOLD)
+    title_font = core_font(30, 700)
+    draw.text((_PS_MARGIN_X + 16, cy), title, font=title_font, fill=_PS_INK, anchor="lm")
+    title_w = title_font.getlength(title)
+    draw.text((_PS_MARGIN_X + 16 + title_w + 14, cy + 1), f"共 {count} 个", font=core_font(20, 400), fill=_PS_MUTED, anchor="lm")
+
+    cmd_font = core_font(20, 630)
+    pill_w = round(cmd_font.getlength(cmd)) + 32
+    right = _PS_W - _PS_MARGIN_X
+    pill_right = right
+    pill_left = pill_right - pill_w
+    draw.rounded_rectangle((pill_left, cy - 19, pill_right, cy + 19), radius=19, fill=(241, 232, 213), outline=(221, 205, 172), width=1)
+    draw.text((pill_left + pill_w / 2, cy), cmd, font=cmd_font, fill=_PS_GOLD_DEEP, anchor="mm")
+    draw.text((pill_left - 10, cy + 1), "发送", font=core_font(19, 400), fill=_PS_MUTED, anchor="rm")
+
+
+@to_thread
+def _render_pool_select_pil(
+    char_cards: List[_PoolSelectCard],
+    weapon_cards: List[_PoolSelectCard],
+    selected_char_id: str,
+    selected_weapon_id: str,
+    prefix: str,
+    cover_files: Dict[str, Path],
+) -> Image.Image:
+    header_h = 178
+    section_top_pad = 26
+    section_head_to_grid = 58
+    section_bottom_gap = 34
+    footer_h = 88
+
+    sections = [
+        (char_cards, "限定角色池", selected_char_id, f"{prefix}切换卡池+编号"),
+        (weapon_cards, "限定武器池", selected_weapon_id, f"{prefix}切换武器卡池+编号"),
+    ]
+    section_layout: List[tuple[List[_PoolSelectCard], str, str, str, int]] = []
+    cur_y = header_h + section_top_pad
+    for cards, label, selected_id, cmd in sections:
+        if not cards:
+            continue
+        section_layout.append((cards, label, selected_id, cmd, cur_y))
+        rows = (len(cards) + _PS_COLS - 1) // _PS_COLS
+        cur_y += section_head_to_grid + rows * _PS_CARD_H + (rows - 1) * _PS_GAP_Y + section_bottom_gap
+
+    if not section_layout:
+        cur_y = header_h + 200
+
+    footer_line_y = cur_y + 6
+    total_h = footer_line_y + footer_h
+    canvas = _make_vertical_gradient(_PS_W, total_h, _PS_BG_TOP, _PS_BG_BOTTOM).convert("RGBA")
+
+    # 背景低对比同心圆装饰
+    bg_overlay = Image.new("RGBA", (_PS_W, total_h), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(bg_overlay)
+    for r in (140, 205, 275, 350):
+        bd.ellipse((_PS_W - 40 - r, -60 - r, _PS_W - 40 + r, -60 + r), outline=(188, 158, 104, 26), width=2)
+    for r in (120, 185, 255):
+        bd.ellipse((-20 - r, total_h - 20 - r, -20 + r, total_h - 20 + r), outline=(188, 158, 104, 22), width=2)
+    canvas.alpha_composite(bg_overlay)
+
+    draw = ImageDraw.Draw(canvas)
+
+    # 顶部标题与装饰线
+    title = "卡池选择"
+    title_font = core_font(46, 700)
+    title_cy = 72
+    draw.text((_PS_W / 2, title_cy), title, font=title_font, fill=_PS_INK, anchor="mm")
+    tw = title_font.getlength(title)
+    line_y = title_cy
+    left_end = _PS_W / 2 - tw / 2 - 34
+    right_end = _PS_W / 2 + tw / 2 + 34
+    draw.line((left_end - 56, line_y, left_end, line_y), fill=(196, 162, 101), width=2)
+    draw.line((right_end, line_y, right_end + 56, line_y), fill=(196, 162, 101), width=2)
+    _draw_diamond(draw, left_end - 62, line_y, 4, (196, 162, 101))
+    _draw_diamond(draw, right_end + 62, line_y, 4, (196, 162, 101))
+
+    subtitle = "选择后直到卡池过期前一直有效" if section_layout else "当前暂无进行中的限定卡池"
+    draw.text((_PS_W / 2, 126), subtitle, font=core_font(21, 400), fill=_PS_SUB, anchor="mm")
+    draw.line((_PS_MARGIN_X, header_h - 12, _PS_W - _PS_MARGIN_X, header_h - 12), fill=(222, 208, 181), width=1)
+
+    for cards, label, selected_id, cmd, section_y in section_layout:
+        _draw_section_header(draw, section_y, label, len(cards), cmd)
+        grid_y = section_y + section_head_to_grid
+        for i, card in enumerate(cards):
+            col = i % _PS_COLS
+            row = i // _PS_COLS
+            x = _PS_MARGIN_X + col * (_PS_CARD_W + _PS_GAP_X)
+            y = grid_y + row * (_PS_CARD_H + _PS_GAP_Y)
+            is_selected = bool(selected_id) and card.pool_id == selected_id
+            cover = _load_pool_cover(card.pic, cover_files, card.name)
+            _draw_pool_card(canvas, card, cover, (x, y), is_selected)
+
+    if not section_layout:
+        draw.text((_PS_W / 2, header_h + 100), "当前没有可用的限定卡池", font=core_font(26, 630), fill=_PS_SUB, anchor="mm")
+
+    draw.line((_PS_MARGIN_X, footer_line_y, _PS_W - _PS_MARGIN_X, footer_line_y), fill=(222, 208, 181), width=1)
+
+    sample_card = next((c for c in char_cards if c.up5_names), None)
+    sample_cmd = f"{prefix}切换卡池 {sample_card.up5_names.split('、')[0]}" if sample_card else ""
+    if not sample_cmd:
+        weapon_sample = next((c for c in weapon_cards if c.up5_names), None)
+        if weapon_sample:
+            sample_cmd = f"{prefix}切换武器卡池 {weapon_sample.up5_names.split('、')[0]}"
+    footer_text = f"也可按名称切换，例如发送「{sample_cmd}」" if sample_cmd else f"发送「{prefix}切换卡池」查看可选卡池"
+    draw.text((_PS_W / 2, footer_line_y + 38), footer_text, font=core_font(20, 400), fill=_PS_SUB, anchor="mm")
+
+    return canvas.convert("RGB")
+
+
 async def render_pool_select(
     char_pools: List[Dict[str, Any]],
     weapon_pools: List[Dict[str, Any]],
@@ -549,120 +960,36 @@ async def render_pool_select(
     prefix: str = "ww",
 ) -> Optional[bytes]:
     """
-    渲染卡池选择界面图片
+    使用 PIL 绘制米色风格卡池选择图片
 
     Args:
         char_pools: 限定角色卡池列表
         weapon_pools: 限定武器卡池列表
         selected_char_id: 当前选中的角色卡池ID
         selected_weapon_id: 当前选中的武器卡池ID
-        start_index: 起始编号
+        start_index: 角色卡池起始编号（武器池独立从 1 开始）
         prefix: 命令前缀
 
     Returns:
         图片 bytes, 或 None (渲染失败)
     """
-    if gacha_sim_templates is None:
-        logger.warning("[模拟抽卡] jinja2 模板引擎不可用")
-        return None
-
-    # 检查是否有可用的渲染方式
-    remote_render_enable = GachaSimConfig.get_config("GachaSimRemoteRenderEnable").data
-    remote_render_url = GachaSimConfig.get_config("GachaSimRemoteRenderUrl").data
-    has_remote = remote_render_enable and remote_render_url
-    has_local = render_html is not None
-
-    if not has_remote and not has_local:
-        logger.warning("[模拟抽卡] 远程渲染未开启且本地渲染模块不可用，无法渲染")
-        return None
-
-    from .pool_manager import get_pool_pic_as_base64
-
-    def build_pool_context(pools: list, start_idx: int, pool_label: str) -> tuple:
-        """构建卡池模板数据"""
-        idx = start_idx
-        result = []
-        for p in pools:
-            up5_names = "、".join([item["name"] for item in p.get("up", {}).get("5star", [])])
-            start_time = p.get("startTime", "")
-            end_time = p.get("endTime", "")
-            if start_time and end_time:
-                start_date = start_time.split(" ")[0] if " " in start_time else start_time
-                end_date = end_time.split(" ")[0] if " " in end_time else end_time
-                time_range = f"{start_date} ~ {end_date}"
-            else:
-                time_range = ""
-            result.append({
-                "index": idx,
-                "id": p.get("id", ""),
-                "name": p.get("name", "未知"),
-                "pic": p.get("pic", ""),
-                "up5_names": up5_names,
-                "time_range": time_range,
-                "pool_type": pool_label,
-            })
-            idx += 1
-        return result, idx
-
-    char_pool_data, _ = build_pool_context(char_pools, start_index, "char")
-    weapon_pool_data, _ = build_pool_context(weapon_pools, 1, "weapon")
-
-    # 图片转 base64（嵌入 HTML，两种渲染方式都适用）
-    for p in char_pool_data:
-        p["pic"] = await get_pool_pic_as_base64(p["pic"])
-    for p in weapon_pool_data:
-        p["pic"] = await get_pool_pic_as_base64(p["pic"])
-
-    font_css_url = GachaSimConfig.get_config("GachaSimFontCssUrl").data
-    context = {
-        "char_pools": char_pool_data,
-        "weapon_pools": weapon_pool_data,
-        "selected_char_id": selected_char_id,
-        "selected_weapon_id": selected_weapon_id,
-        "prefix": prefix,
-        "font_css_url": font_css_url,
-    }
-
-    # 远程渲染
-    if has_remote:
-        try:
-            template = gacha_sim_templates.get_template("pool_select.html")
-            html_content = template.render(**context)
-
-            import time as _time
-            _start = _time.time()
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(
-                    remote_render_url,
-                    json={"html": html_content},
-                    headers={"Content-Type": "application/json"},
-                )
-                if response.status_code == 200:
-                    _elapsed = _time.time() - _start
-                    logger.info(
-                        f"[模拟抽卡] 卡池选择远程渲染成功，耗时: {_elapsed:.2f}s"
-                    )
-                    return response.content
-                else:
-                    logger.warning(
-                        f"[模拟抽卡] 卡池选择远程渲染失败: HTTP {response.status_code}"
-                    )
-        except Exception as e:
-            logger.warning(f"[模拟抽卡] 卡池选择远程渲染异常: {e}")
-
-    # 本地渲染
-    if not has_local:
-        return None
+    char_cards = _build_pool_select_cards(char_pools, start_index)
+    # 武器池选择逻辑从 1 开始索引，编号必须独立从 1 起
+    weapon_cards = _build_pool_select_cards(weapon_pools, 1)
+    cover_files = await _prepare_pool_cover_files([c.pic for c in char_cards + weapon_cards if c.pic])
 
     try:
-        img_bytes = await render_html(
-            gacha_sim_templates,
-            "pool_select.html",
-            context,
+        img = await _render_pool_select_pil(
+            char_cards,
+            weapon_cards,
+            selected_char_id,
+            selected_weapon_id,
+            prefix.strip() or "ww",
+            cover_files,
         )
-        return img_bytes
-    except Exception as e:
-        logger.error(f"[模拟抽卡] 卡池选择渲染失败: {e}")
+        return await convert_img(img)
+    except (OSError, ValueError) as e:
+        logger.error(f"[模拟抽卡] 卡池选择 PIL 渲染失败: {e}")
         return None
 
 
