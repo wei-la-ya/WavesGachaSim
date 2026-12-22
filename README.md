@@ -18,7 +18,7 @@
 - 📈 **出货统计** - 记录你的 5 星出货历史
 - 🔢 **特征码系统** - 9 位数字用户标识，绑定抽卡记录
 - 📅 **每日抽卡限制** - 可配置的每日抽卡上限
-- 🖼️ **精美图片渲染** - 支持本地/远程渲染，失败自动回退文本
+- 🖼️ **精美图片渲染** - 原生 PIL 绘制（Core 线程池执行），失败自动回退文本
 - 🔄 **卡池自动更新** - 每日自动从 API 获取最新卡池
 
 ## 📋 命令列表
@@ -53,8 +53,6 @@ git clone https://github.com/wei-la-ya/WavesGachaSim.git
 | `GachaSimDailyLimit` | 300 | 每日抽卡次数上限 |
 | `GachaSimMasterUnlimited` | ✅ 开启 | 主人无限抽取 |
 | `GachaSimTextFallback` | ✅ 开启 | 渲染失败时使用文本 |
-| `GachaSimRemoteRenderEnable` | ❌ 关闭 | 外置渲染开关 |
-| `GachaSimRemoteRenderUrl` | http://127.0.0.1:3000/render | 外置渲染地址 |
 | `GachaSimPoolMode` | 跟随接口 | 卡池选择模式 |
 | `GachaSimUserSwitchAll` | ✅ 开启 | 用户可切换全部卡池 |
 
@@ -81,7 +79,7 @@ WavesGachaSim/
     ├── config/
     │   ├── standard_pools.json # 常驻池配置
     │   └── weapons_3star.json # 3星武器列表
-    ├── templates/              # HTML 模板
+    ├── templates/assets/       # 卡框与图标素材
     └── texture2d/             # 图片素材
 ```
 

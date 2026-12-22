@@ -45,23 +45,8 @@ GACHA_SIM_CONFIG_DEFAULT: Dict[str, GSC] = {
     ),
     "GachaSimTextFallback": GsBoolConfig(
         title="渲染失败时使用文本",
-        desc="HTML图片渲染失败时，自动回退为纯文本发送结果",
+        desc="图片渲染失败时，自动回退为纯文本发送结果",
         data=True,
-    ),
-    "GachaSimRemoteRenderEnable": GsBoolConfig(
-        title="外置渲染开关",
-        desc="开启后将使用外置渲染服务进行HTML渲染，失败时自动回退到本地渲染",
-        data=False,
-    ),
-    "GachaSimRemoteRenderUrl": GsStrConfig(
-        title="外置渲染地址",
-        desc="外置渲染服务的API地址，例如：http://127.0.0.1:3000/render",
-        data="http://127.0.0.1:3000/render",
-    ),
-    "GachaSimFontCssUrl": GsStrConfig(
-        title="外置渲染字体CSS地址",
-        desc="用于HTML渲染的字体CSS URL，外置渲染时传递",
-        data="https://fonts.loli.net/css2?family=JetBrains+Mono:wght@500;700&family=Oswald:wght@500;700&family=Noto+Sans+SC:wght@400;700&family=Noto+Color+Emoji&display=swap",
     ),
     "GachaSimPoolMode": GsStrConfig(
         title="卡池选择模式",

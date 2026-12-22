@@ -1,9 +1,10 @@
-"""鸣潮抽卡模拟器 - 渲染抽卡结果图片"""
+"""鸣潮抽卡模拟器 - PIL 图片渲染（统一在 Core 线程池内执行）"""
 import asyncio
-import base64
 import hashlib
+import json
+import random
 from dataclasses import dataclass
-from io import BytesIO
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -15,13 +16,7 @@ from gsuid_core.pool import to_thread
 from gsuid_core.utils.fonts.fonts import core_font
 from gsuid_core.utils.image.convert import convert_img
 
-from .gacha_sim_config import GachaSimConfig
-
 try:
-    from XutheringWavesUID.XutheringWavesUID.utils.render_utils import (
-        render_html,
-        image_to_base64,
-    )
     from XutheringWavesUID.XutheringWavesUID.utils.resource.RESOURCE_PATH import (
         ROLE_PILE_PATH,
         WEAPON_PATH,
@@ -32,38 +27,33 @@ try:
         weapon_name_to_weapon_id,
     )
 except ImportError as e:
-    logger.warning(f"[模拟抽卡] 渲染模块导入失败: {e}")
-    render_html = None
-    image_to_base64 = None
+    logger.warning(f"[模拟抽卡] XutheringWavesUID 资源路径导入失败，立绘查找范围将受限: {e}")
     ROLE_PILE_PATH = None
     WEAPON_PATH = None
     AVATAR_PATH = None
     char_name_to_char_id = None
     weapon_name_to_weapon_id = None
 
-# 检查本地渲染依赖
 try:
-    from jinja2 import Environment as _check_jinja  # noqa: F401
-    _JINJA2_AVAILABLE = True
-except ImportError:
-    _JINJA2_AVAILABLE = False
-    logger.warning("[模拟抽卡] 未安装 jinja2，HTML模板渲染不可用。")
-    logger.info("[模拟抽卡] 安装方法 Linux/Mac: 在当前目录下执行 source .venv/bin/activate && uv pip install jinja2")
-    logger.info("[模拟抽卡] 安装方法 Windows: 在当前目录下执行 .venv\\Scripts\\activate; uv pip install jinja2")
-
-try:
-    from playwright.async_api import async_playwright as _check_pw  # noqa: F401
-    _PLAYWRIGHT_AVAILABLE = True
-except ImportError:
-    _PLAYWRIGHT_AVAILABLE = False
-
-# 启动时输出依赖状态
-if render_html is None:
-    logger.warning("[模拟抽卡] XutheringWavesUID 渲染模块不可用，本地渲染将不可用。请确保安装了 XutheringWavesUID 插件，或开启外置渲染。")
-if not _PLAYWRIGHT_AVAILABLE and render_html is not None:
-    logger.warning("[模拟抽卡] 未安装 playwright，本地HTML截图渲染不可用。")
-    logger.info("[模拟抽卡] 安装方法 Linux/Mac: 在当前目录下执行 source .venv/bin/activate && uv pip install playwright && uv run playwright install chromium")
-    logger.info("[模拟抽卡] 安装方法 Windows: 在当前目录下执行 .venv\\Scripts\\activate; uv pip install playwright; uv run playwright install chromium")
+    from XutheringWavesUID.XutheringWavesUID.utils.fonts.waves_fonts import (
+        waves_font_20,
+        waves_font_23,
+        waves_font_24,
+        waves_font_25,
+        waves_font_30,
+        waves_font_32,
+        waves_font_40,
+    )
+    from XutheringWavesUID.XutheringWavesUID.utils.image import (
+        add_footer,
+        get_square_avatar_path,
+        get_square_weapon_path,
+        get_waves_bg,
+    )
+    _XW_UID_LOG_AVAILABLE = True
+except ImportError as e:
+    logger.warning(f"[模拟抽卡] XutheringWavesUID 记录图素材不可用: {e}")
+    _XW_UID_LOG_AVAILABLE = False
 
 # 资源目录
 PLUGIN_DIR = Path(__file__).parent
@@ -71,42 +61,11 @@ TEMPLATE_DIR = PLUGIN_DIR / "templates"
 TEXTURE_DIR = PLUGIN_DIR / "texture2d"
 WEAPON_TYPE_ICON_DIR = TEMPLATE_DIR / "assets" / "weapon_type"
 ELEMENT_TYPE_ICON_DIR = TEMPLATE_DIR / "assets" / "element_type"
-
-# Jinja2 Environment
-try:
-    from jinja2 import Environment, FileSystemLoader
-
-    gacha_sim_templates = Environment(
-        loader=FileSystemLoader([str(TEMPLATE_DIR)])
-    )
-except Exception:
-    gacha_sim_templates = None
-
-
-def _file_to_data_url(fp: Path, mime: str = None) -> str:
-    """文件转 data URL，自动从扩展名检测 MIME 类型"""
-    if not fp.exists():
-        return ""
-    if mime is None:
-        ext = fp.suffix.lower()
-        if ext == ".webp":
-            mime = "image/webp"
-        elif ext == ".jpg" or ext == ".jpeg":
-            mime = "image/jpeg"
-        elif ext == ".gif":
-            mime = "image/gif"
-        else:
-            mime = "image/png"
-    data = fp.read_bytes()
-    b64 = base64.b64encode(data).decode()
-    return f"data:{mime};base64,{b64}"
+CARD_FRAMES_DIR = TEMPLATE_DIR / "assets" / "card_frames"
 
 
 # 武器子类型缓存
 _weapon_type_cache: Dict[str, int] = {}
-
-# 武器类型图标缓存 (type_id -> base64 data URL)
-_weapon_type_icon_cache: Dict[int, str] = {}
 
 # 武器类型图标文件名映射
 _WEAPON_TYPE_ICON_FILES = {
@@ -126,47 +85,6 @@ _ATTRIBUTE_ID_TO_ELEMENT = {
     5: "衍射",
     6: "湮灭",
 }
-
-
-def _get_weapon_type_icons() -> Dict[int, str]:
-    """
-    加载武器类型图标为 base64 data URL。
-    图标来源: astrbot_plugin_ww_gacha_sim (白色透明底PNG)
-    """
-    global _weapon_type_icon_cache
-    if _weapon_type_icon_cache:
-        return _weapon_type_icon_cache
-
-    for type_id, basename in _WEAPON_TYPE_ICON_FILES.items():
-        icon_path = WEAPON_TYPE_ICON_DIR / f"{basename}.webp"
-        if not icon_path.exists():
-            icon_path = WEAPON_TYPE_ICON_DIR / f"{basename}.png"
-        if icon_path.exists():
-            _weapon_type_icon_cache[type_id] = _file_to_data_url(icon_path)
-
-    logger.debug(f"[模拟抽卡] 已加载 {len(_weapon_type_icon_cache)} 个武器类型图标")
-    return _weapon_type_icon_cache
-
-
-# 元素类型图标缓存 (attributeId -> base64 data URL)
-_element_type_icon_cache: Dict[int, str] = {}
-
-
-def _get_element_type_icons() -> Dict[int, str]:
-    """加载角色元素类型图标为 base64 data URL"""
-    global _element_type_icon_cache
-    if _element_type_icon_cache:
-        return _element_type_icon_cache
-
-    for attr_id, element_name in _ATTRIBUTE_ID_TO_ELEMENT.items():
-        icon_path = ELEMENT_TYPE_ICON_DIR / f"attr_simple_{element_name}.webp"
-        if not icon_path.exists():
-            icon_path = ELEMENT_TYPE_ICON_DIR / f"attr_simple_{element_name}.png"
-        if icon_path.exists():
-            _element_type_icon_cache[attr_id] = _file_to_data_url(icon_path)
-
-    logger.debug(f"[模拟抽卡] 已加载 {len(_element_type_icon_cache)} 个元素类型图标")
-    return _element_type_icon_cache
 
 
 def _load_weapon_types() -> Dict[str, int]:
@@ -189,7 +107,6 @@ def _load_weapon_types() -> Dict[str, int]:
         # 遍历所有 JSON 文件
         for json_file in xwuid_path.glob("*.json"):
             try:
-                import json
                 data = json.loads(json_file.read_text(encoding="utf-8"))
                 name = data.get("name", "")
                 wtype = data.get("type", 0)
@@ -236,7 +153,6 @@ def _load_char_attributes() -> Dict[str, int]:
             logger.warning("[模拟抽卡] 角色详情数据目录不存在")
             return {}
 
-        import json
         for json_file in xwuid_path.glob("*.json"):
             try:
                 data = json.loads(json_file.read_text(encoding="utf-8"))
@@ -262,117 +178,145 @@ def _get_char_element(char_name: str) -> int:
     return char_attrs.get(char_name, 0)
 
 
-# 卡框精灵图缓存
-_card_frame_cache: Dict[str, str] = {}
-
-CARD_FRAMES_DIR = TEMPLATE_DIR / "assets" / "card_frames"
-
-
-def _get_card_frame_images() -> Dict[str, str]:
-    """加载卡框精灵图为 base64 data URL"""
-    global _card_frame_cache
-    if _card_frame_cache:
-        return _card_frame_cache
-
-    frame_files = {
-        "bg_3": "bg_star_3star",
-        "bg_4": "bg_star_4star",
-        "bg_5": "bg_star_5star",
-        "show_3": "show_star_3star",
-        "show_4": "show_star_4star",
-        "show_5": "show_star_5star",
-    }
-
-    for key, basename in frame_files.items():
-        # 优先 webp，其次 png
-        fp = CARD_FRAMES_DIR / f"{basename}.webp"
-        if not fp.exists():
-            fp = CARD_FRAMES_DIR / f"{basename}.png"
+def _find_asset_file(directory: Path, stem: str) -> Optional[Path]:
+    for ext in (".webp", ".png"):
+        fp = directory / f"{stem}{ext}"
         if fp.exists():
-            _card_frame_cache[key] = _file_to_data_url(fp)
-
-    # 半调图案
-    bandiao_path = TEMPLATE_DIR / "assets" / "bandiao.webp"
-    if not bandiao_path.exists():
-        bandiao_path = TEMPLATE_DIR / "assets" / "bandiao.png"
-    if bandiao_path.exists():
-        _card_frame_cache["bandiao"] = _file_to_data_url(bandiao_path, "image/png")
-
-    return _card_frame_cache
+            return fp
+    return None
 
 
-def _get_background() -> str:
-    """获取背景图 base64"""
-    bg_file = TEXTURE_DIR / "beijing.webp"
-    if not bg_file.exists():
-        bg_file = TEXTURE_DIR / "beijing.png"
-    return _file_to_data_url(bg_file)
+@lru_cache(maxsize=256)
+def _load_rgba_cached(fp_str: str) -> Image.Image:
+    with Image.open(fp_str) as im:
+        return im.convert("RGBA")
 
 
-def _find_image(name: str, item_type: str, resource_id: str = "") -> str:
-    """
-    查找角色/武器图片并转为 base64 data URL。
-    - texture2d目录: 角色为 {char_id}.png，武器为 {weapon_id}.png
-    - fallback: XutheringWavesUID 的 ROLE_PILE_PATH / WEAPON_PATH
-    """
-    if image_to_base64 is None:
-        return ""
+def _multiply_alpha(im: Image.Image, factor: float) -> Image.Image:
+    out = im.copy()
+    alpha = out.getchannel("A").point(lambda v: round(v * factor))
+    out.putalpha(alpha)
+    return out
 
+
+@lru_cache(maxsize=4)
+def _result_bg_layer() -> Image.Image:
+    bg_fp = _find_asset_file(TEXTURE_DIR, "beijing")
+    if bg_fp is None:
+        return Image.new("RGBA", (1920, 1080), (26, 26, 46))
+    bg = _load_rgba_cached(str(bg_fp))
+    scale = max(1920 / bg.width, 1080 / bg.height)
+    nw, nh = round(bg.width * scale), round(bg.height * scale)
+    big = bg.resize((nw, nh), Image.Resampling.BILINEAR)
+    left, top = (nw - 1920) // 2, (nh - 1080) // 2
+    return big.crop((left, top, left + 1920, top + 1080))
+
+
+@lru_cache(maxsize=8)
+def _card_frame_layer(star: int, kind: str) -> Image.Image:
+    stem = f"bg_star_{star}star" if kind == "bg" else f"show_star_{star}star"
+    fp = _find_asset_file(CARD_FRAMES_DIR, stem)
+    if fp is None:
+        return Image.new("RGBA", (318, 456) if kind == "bg" else (265, 380), (0, 0, 0, 0))
+    im = _load_rgba_cached(str(fp))
+    target = (318, 456) if kind == "bg" else (265, 380)
+    return im.resize(target, Image.Resampling.BILINEAR)
+
+
+@lru_cache(maxsize=2)
+def _bandiao_layer() -> Image.Image:
+    fp = _find_asset_file(TEMPLATE_DIR / "assets", "bandiao")
+    if fp is None:
+        return Image.new("RGBA", (265, 380), (0, 0, 0, 0))
+    im = _load_rgba_cached(str(fp))
+    scale = max(265 / im.width, 380 / im.height)
+    nw, nh = round(im.width * scale), round(im.height * scale)
+    cov = im.resize((nw, nh), Image.Resampling.BILINEAR)
+    cov = cov.crop(((nw - 265) // 2, (nh - 380) // 2, (nw - 265) // 2 + 265, (nh - 380) // 2 + 380))
+    return _multiply_alpha(cov, 0.618)
+
+
+@lru_cache(maxsize=32)
+def _result_icon_layer(kind: str, icon_id: int) -> Optional[Image.Image]:
+    if kind == "weapon":
+        basename = _WEAPON_TYPE_ICON_FILES.get(icon_id)
+        fp = _find_asset_file(WEAPON_TYPE_ICON_DIR, basename) if basename else None
+    else:
+        el_name = _ATTRIBUTE_ID_TO_ELEMENT.get(icon_id)
+        fp = _find_asset_file(ELEMENT_TYPE_ICON_DIR, f"attr_simple_{el_name}") if el_name else None
+    if fp is None:
+        return None
+    im = _load_rgba_cached(str(fp))
+    scale = min(42 / im.width, 42 / im.height)
+    nw, nh = max(1, round(im.width * scale)), max(1, round(im.height * scale))
+    tile = Image.new("RGBA", (42, 42), (0, 0, 0, 0))
+    tile.paste(im.resize((nw, nh), Image.Resampling.BILINEAR), ((42 - nw) // 2, (42 - nh) // 2))
+    return _multiply_alpha(tile, 0.9)
+
+
+@lru_cache(maxsize=128)
+def _portrait_layer(fp_str: str) -> Image.Image:
+    im = _load_rgba_cached(fp_str)
+    pw = round(0.77 * 265)
+    ph = max(1, round(pw * im.height / im.width))
+    return im.resize((pw, ph), Image.Resampling.BILINEAR)
+
+
+def _find_image_file(name: str, item_type: str, resource_id: str = "") -> Optional[Path]:
+    """按原优先级查找立绘文件路径：texture2d → XWUID 立绘/武器图/头像"""
     rid = resource_id
 
     if item_type == "character":
         if not rid and char_name_to_char_id:
             rid = char_name_to_char_id(name) or ""
-        
-        # 从texture2d目录查找（优先 webp > png）
-        if TEXTURE_DIR.exists() and rid:
-            fp = TEXTURE_DIR / f"{rid}.webp"
-            if fp.exists():
-                return image_to_base64(fp)
-            fp = TEXTURE_DIR / f"{rid}.png"
-            if fp.exists():
-                return image_to_base64(fp)
-        
-        # fallback: XutheringWavesUID
-        if rid and ROLE_PILE_PATH:
-            fp = ROLE_PILE_PATH / f"role_pile_{rid}.webp"
-            if fp.exists():
-                return image_to_base64(fp)
-            fp = ROLE_PILE_PATH / f"role_pile_{rid}.png"
-            if fp.exists():
-                return image_to_base64(fp)
-        # fallback: avatar
-        if rid and AVATAR_PATH:
-            fp = AVATAR_PATH / f"role_head_{rid}.webp"
-            if fp.exists():
-                return image_to_base64(fp)
-            fp = AVATAR_PATH / f"role_head_{rid}.png"
-            if fp.exists():
-                return image_to_base64(fp)
+        if rid:
+            fp = _find_asset_file(TEXTURE_DIR, rid)
+            if fp is not None:
+                return fp
+            if ROLE_PILE_PATH is not None:
+                fp = _find_asset_file(Path(str(ROLE_PILE_PATH)), f"role_pile_{rid}")
+                if fp is not None:
+                    return fp
+            if AVATAR_PATH is not None:
+                fp = _find_asset_file(Path(str(AVATAR_PATH)), f"role_head_{rid}")
+                if fp is not None:
+                    return fp
 
     elif item_type == "weapon":
         if not rid and weapon_name_to_weapon_id:
             rid = weapon_name_to_weapon_id(name) or ""
-        
-        # 从texture2d目录查找（优先 webp > png）
-        if TEXTURE_DIR.exists() and rid:
-            fp = TEXTURE_DIR / f"{rid}.webp"
-            if fp.exists():
-                return image_to_base64(fp)
-            fp = TEXTURE_DIR / f"{rid}.png"
-            if fp.exists():
-                return image_to_base64(fp)
-        
-        # fallback: XutheringWavesUID
-        if rid and WEAPON_PATH:
-            fp = WEAPON_PATH / f"weapon_{rid}.webp"
-            if fp.exists():
-                return image_to_base64(fp)
-            fp = WEAPON_PATH / f"weapon_{rid}.png"
-            if fp.exists():
-                return image_to_base64(fp)
+        if rid:
+            fp = _find_asset_file(TEXTURE_DIR, rid)
+            if fp is not None:
+                return fp
+            if WEAPON_PATH is not None:
+                fp = _find_asset_file(Path(str(WEAPON_PATH)), f"weapon_{rid}")
+                if fp is not None:
+                    return fp
 
-    return ""
+    return None
+
+
+def _draw_title_with_shadow(canvas: Image.Image, text: str, cx: int, top_y: int) -> None:
+    font = core_font(32, 700)
+    pad = 20
+    tw = int(font.getlength(text)) + pad * 2
+    th = 60
+    tile = Image.new("RGBA", (tw, th + pad * 2), (0, 0, 0, 0))
+    mask = Image.new("L", tile.size, 0)
+    ImageDraw.Draw(mask).text((pad, pad), text, font=font, fill=255)
+
+    sh_mask = mask.filter(ImageFilter.GaussianBlur(2))
+    sh = Image.new("RGBA", tile.size, (0, 0, 0, 0))
+    sh.putalpha(sh_mask.point(lambda v: round(v * 0.8)))
+    shifted = Image.new("RGBA", tile.size, (0, 0, 0, 0))
+    shifted.alpha_composite(sh, (2, 2))
+    tile.alpha_composite(shifted)
+
+    fill = Image.new("RGBA", tile.size, (211, 188, 142, 0))
+    fill.putalpha(mask)
+    tile.alpha_composite(fill)
+    canvas.alpha_composite(tile, (round(cx - tw / 2), top_y - pad))
 
 
 async def get_xwuid_current_uid(user_id: str, bot_id: str) -> str:
@@ -391,6 +335,99 @@ async def get_xwuid_current_uid(user_id: str, bot_id: str) -> str:
     return uid
 
 
+@to_thread
+def _render_gacha_result_pil(
+    results: List[Dict[str, Any]],
+    pool_name: str,
+    signature_code: str,
+    draw_type: int,
+    display_uid: str,
+) -> Image.Image:
+    """同步绘制抽卡结果图（在 Core 线程池执行），1920x1080 原生分辨率"""
+    items = []
+    for r in results:
+        star = int(r.get("star", 3))
+        name = str(r.get("name", ""))
+        item_type = str(r.get("type", "character"))
+        icon_id = _get_weapon_subtype(name) if item_type == "weapon" else _get_char_element(name)
+        icon_layer = _result_icon_layer("weapon" if item_type == "weapon" else "character", icon_id) if icon_id else None
+        items.append({
+            "star": star,
+            "name": name,
+            "is_up": bool(r.get("is_up", False)),
+            "image_file": _find_image_file(name, item_type, str(r.get("resource_id", "") or "")),
+            "icon": icon_layer,
+        })
+
+    # 排序: 当期UP五星 > 非UP五星 > 当期UP四星 > 非UP四星 > 三星
+    def _sort_key(item: dict) -> int:
+        s, up = item["star"], item["is_up"]
+        if s == 5 and up:
+            return 0
+        if s == 5 and not up:
+            return 1
+        if s == 4 and up:
+            return 2
+        if s == 4 and not up:
+            return 3
+        return 4
+
+    items.sort(key=_sort_key)
+
+    canvas = _result_bg_layer().copy()
+    cols = 1 if draw_type == 1 else 5
+    rows = max(1, (len(items) + cols - 1) // cols)
+    grid_w = cols * 265 + (cols - 1) * 15
+    grid_h = rows * 380 + (rows - 1) * 15
+    grid_x = (1920 - grid_w) / 2
+    grid_y = (1080 - grid_h) / 2
+
+    bg_layers = {s: _card_frame_layer(s, "bg") for s in (3, 4, 5)}
+    show_layers = {s: _card_frame_layer(s, "show") for s in (3, 4, 5)}
+    bandiao = _bandiao_layer()
+
+    for idx, item in enumerate(items):
+        col, row = idx % cols, idx // cols
+        fx = grid_x + col * 280
+        fy = grid_y + row * 395
+        star = item["star"] if item["star"] in (3, 4, 5) else 3
+
+        canvas.alpha_composite(bg_layers[star], (round(fx - 26.5), round(fy - 38)))
+
+        fp = item["image_file"]
+        if fp is not None:
+            portrait = _portrait_layer(str(fp))
+            px = fx + (265 - portrait.width) / 2
+            py = fy + 349.6 - portrait.height
+            canvas.alpha_composite(portrait, (round(px), round(py)))
+        else:
+            # 无立绘时显示名称占位
+            pf = core_font(20, 600)
+            ImageDraw.Draw(canvas).text(
+                (fx + 132.5, fy + 180), item["name"], font=pf, fill=(235, 225, 205),
+                stroke_width=1, stroke_fill=(30, 26, 40), anchor="mm",
+            )
+
+        canvas.alpha_composite(bandiao, (round(fx), round(fy + 19)))
+        canvas.alpha_composite(show_layers[star], (round(fx), round(fy + 19)))
+
+        icon = item["icon"]
+        if icon is not None:
+            canvas.alpha_composite(icon, (round(fx + 26.5), round(fy + 311.4)))
+
+    _draw_title_with_shadow(canvas, pool_name, 960, 20)
+
+    code_text = f"UID: {display_uid}" if display_uid else (f"特征码: {signature_code}" if signature_code else "")
+    if code_text:
+        draw = ImageDraw.Draw(canvas)
+        draw.text(
+            (1905, 1073), code_text, font=core_font(20, 700), fill=(255, 255, 255),
+            stroke_width=1, stroke_fill=(0, 0, 0), anchor="rs",
+        )
+
+    return canvas.convert("RGB")
+
+
 async def render_gacha_result(
     results: List[Dict[str, Any]],
     pool_name: str,
@@ -399,7 +436,7 @@ async def render_gacha_result(
     display_uid: str = "",
 ) -> Optional[bytes]:
     """
-    渲染抽卡结果为图片
+    使用 PIL 渲染抽卡结果（在 Core 渲染线程池执行）
 
     Args:
         results: 抽卡结果列表
@@ -411,126 +448,11 @@ async def render_gacha_result(
     Returns:
         图片 bytes, 或 None (渲染失败)
     """
-    if gacha_sim_templates is None:
-        logger.warning("[模拟抽卡] jinja2 模板引擎不可用")
-        return None
-
-    # 检查是否有可用的渲染方式
-    remote_render_enable = GachaSimConfig.get_config("GachaSimRemoteRenderEnable").data
-    remote_render_url = GachaSimConfig.get_config("GachaSimRemoteRenderUrl").data
-    has_remote = remote_render_enable and remote_render_url
-    has_local = render_html is not None
-
-    if not has_remote and not has_local:
-        logger.warning("[模拟抽卡] 远程渲染未开启且本地渲染模块不可用，无法渲染")
-        return None
-
-    # 卡片素材
-    bg_image = _get_background()
-    weapon_type_icons = _get_weapon_type_icons()
-    element_type_icons = _get_element_type_icons()
-    card_frames = _get_card_frame_images()
-
-    # 为每个结果填充图片
-    items = []
-    for r in results:
-        item = {
-            "star": r["star"],
-            "name": r["name"],
-            "is_up": r.get("is_up", False),
-            "type": r.get("type", "character"),
-            "pity_count": r.get("pity_count", 0),
-            "image": _find_image(
-                r["name"],
-                r.get("type", "character"),
-                r.get("resource_id", ""),
-            ),
-            "weapon_type": _get_weapon_subtype(r["name"]) if r.get("type") == "weapon" else 0,
-            "element_type": _get_char_element(r["name"]) if r.get("type") == "character" else 0,
-        }
-        items.append(item)
-
-    # 排序: 当期UP五星 > 非UP五星 > 当期UP四星 > 非UP四星 > 三星
-    def _sort_key(item):
-        s = item["star"]
-        up = item["is_up"]
-        if s == 5 and up:
-            return 0
-        elif s == 5 and not up:
-            return 1
-        elif s == 4 and up:
-            return 2
-        elif s == 4 and not up:
-            return 3
-        else:
-            return 4
-
-    items.sort(key=_sort_key)
-
-    context = {
-        "pool_name": pool_name,
-        "items": items,
-        "draw_type": draw_type,
-        "total_count": len(results),
-        "bg_image": bg_image,
-        "signature_code": signature_code,
-        "display_uid": display_uid,
-        "weapon_type_icons": weapon_type_icons,
-        "element_type_icons": element_type_icons,
-        "card_frames": card_frames,
-    }
-
-    # 远程渲染配置
-    font_css_url = GachaSimConfig.get_config("GachaSimFontCssUrl").data
-
-    # 尝试远程渲染（如果开启）
-    if has_remote:
-        try:
-            context["font_css_url"] = font_css_url
-
-            # 渲染 HTML 模板为字符串
-            template = gacha_sim_templates.get_template("gacha_result.html")
-            html_content = template.render(**context)
-
-            import time as _time
-            _start = _time.time()
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(
-                    remote_render_url,
-                    json={"html": html_content},
-                    headers={"Content-Type": "application/json"},
-                )
-                if response.status_code == 200:
-                    _elapsed = _time.time() - _start
-                    logger.info(
-                        f"[模拟抽卡] 远程渲染成功，耗时: {_elapsed:.2f}s，"
-                        f"图片大小: {len(response.content)} bytes"
-                    )
-                    return response.content
-                else:
-                    logger.warning(
-                        f"[模拟抽卡] 远程渲染失败: HTTP {response.status_code}, "
-                        f"响应: {response.text[:200]}"
-                    )
-        except httpx.TimeoutException:
-            logger.warning("[模拟抽卡] 远程渲染超时，将回退到本地渲染")
-        except Exception as e:
-            logger.warning(f"[模拟抽卡] 远程渲染异常: {e}, 将回退到本地渲染")
-
-    # 本地渲染（默认或远程失败时回退）
-    if not has_local:
-        logger.warning("[模拟抽卡] 远程渲染失败且本地渲染模块不可用")
-        return None
-
     try:
-        img_bytes = await render_html(
-            gacha_sim_templates,
-            "gacha_result.html",
-            context,
-        )
-        return img_bytes
+        img = await _render_gacha_result_pil(results, pool_name, signature_code, draw_type, display_uid)
+        return await convert_img(img)
     except Exception as e:
-        logger.error(f"[模拟抽卡] 渲染失败: {e}")
+        logger.error(f"[模拟抽卡] 抽卡结果 PIL 渲染失败: {e}")
         return None
 
 
@@ -1041,81 +963,37 @@ def _format_timestamp(ts: int) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
 
 
-async def render_gacha_log_image(
-    records: List[Dict[str, Any]],
-    signature_code: str = "",
-) -> Optional[bytes]:
-    """
-    渲染模拟抽卡记录为图片（xwuid同款样式）
-
-    Args:
-        records: 5星历史记录列表
-        signature_code: 用户特征码
-
-    Returns:
-        图片 bytes, 或 None (渲染失败)
-    """
-    try:
-        from PIL import Image, ImageDraw
-        import random
-        import math
-    except ImportError:
-        logger.warning("[模拟抽卡] PIL 不可用，无法渲染抽卡记录图片")
-        return None
-
-    # 尝试导入 XutheringWavesUID 字体和工具
-    try:
-        from XutheringWavesUID.XutheringWavesUID.utils.fonts.waves_fonts import (
-            waves_font_18,
-            waves_font_20,
-            waves_font_23,
-            waves_font_24,
-            waves_font_25,
-            waves_font_30,
-            waves_font_32,
-            waves_font_40,
-        )
-        from gsuid_core.utils.image.convert import convert_img
-        from gsuid_core.utils.image.image_tools import crop_center_img
-        from XutheringWavesUID.XutheringWavesUID.utils.image import (
-            get_waves_bg,
-            add_footer,
-            get_square_avatar,
-            get_square_weapon,
-            cropped_square_avatar,
-        )
-        from XutheringWavesUID.XutheringWavesUID.utils.resource.RESOURCE_PATH import AVATAR_PATH
-        _XW_UID_AVAILABLE = True
-    except ImportError as e:
-        logger.warning(f"[模拟抽卡] XutheringWavesUID 渲染资源不可用: {e}")
-        _XW_UID_AVAILABLE = False
-
-    # 颜色
+@to_thread
+def _render_gacha_log_pil(records: List[Dict[str, Any]], signature_code: str) -> Image.Image:
+    """同步绘制模拟抽卡记录（在 Core 线程池执行）"""
+    records = [dict(r) for r in records]
     GOLD = (255, 215, 0)
     WHITE = (255, 255, 255)
     GRAY = (157, 157, 157)
 
+    def _font(size: int) -> ImageFont.FreeTypeFont:
+        if _XW_UID_LOG_AVAILABLE:
+            return {
+                20: waves_font_20,
+                23: waves_font_23,
+                24: waves_font_24,
+                25: waves_font_25,
+                30: waves_font_30,
+                32: waves_font_32,
+                40: waves_font_40,
+            }[size]
+        return core_font(size, 500)
+
     if not records:
-        h = 400
-        img = Image.new("RGB", (1000, h), (25, 25, 35))
+        img = Image.new("RGB", (1000, 400), (25, 25, 35))
         draw = ImageDraw.Draw(img)
-        if _XW_UID_AVAILABLE:
-            draw.text((500, 160), "模拟抽卡", GOLD, waves_font_40, "mm")
-            draw.text((500, 220), "暂无抽卡记录", GRAY, waves_font_20, "mm")
-            draw.text((500, 270), "进行模拟抽卡后将显示记录", GRAY, waves_font_20, "mm")
-            if signature_code:
-                draw.text((500, 340), f"特征码: {signature_code}", GOLD, waves_font_25, "mm")
-        else:
-            draw.text((500, 200), "模拟抽卡 - 暂无记录", WHITE, ImageFont.load_default(), "mm")
-        buf = BytesIO()
-        img.save(buf, format="PNG", quality=95)
-        return buf.getvalue()
+        draw.text((500, 160), "模拟抽卡", GOLD, _font(40), "mm")
+        draw.text((500, 220), "暂无抽卡记录", GRAY, _font(20), "mm")
+        draw.text((500, 270), "进行模拟抽卡后将显示记录", GRAY, _font(20), "mm")
+        if signature_code:
+            draw.text((500, 340), f"特征码: {signature_code}", GOLD, _font(25), "mm")
+        return img
 
-    # 将 WavesGachaSim 记录转换为 xwuid 格式
-    # WavesGachaSim: name, star, item_type, is_up, pity_count, pool_type, created_at
-    # xwuid格式: name, resourceType, resourceId, qualityLevel, is_up, gacha_num, time
-
-    # 按卡池分组，统计每个卡池
     pools_data: Dict[str, Dict] = {}
     for r in records:
         pt = r.get("pool_type", "unknown")
@@ -1128,8 +1006,6 @@ async def render_gacha_log_image(
                 "r_num": [],
                 "up_list": [],
                 "rank_s_list": [],
-                "time_range": "",
-                "all_time": "",
                 "level": 0,
             }
 
@@ -1138,10 +1014,8 @@ async def render_gacha_log_image(
         pool_records = [r for r in records if r.get("pool_type") == pt]
         for record in pool_records:
             record["time"] = _format_timestamp(record.get("created_at", 0))
-            # 转换字段名以匹配 xwuid 格式
             record["qualityLevel"] = record.get("star", 5)
             record["resourceType"] = "武器" if record.get("type") == "weapon" else "角色"
-            # 查找 resourceId
             rid = record.get("resource_id", "")
             if not rid:
                 if record.get("type") == "weapon" and weapon_name_to_weapon_id:
@@ -1162,115 +1036,83 @@ async def render_gacha_log_image(
             pool_d["total"] += 1
         pool_d["remain"] = num - 1
 
-    # 计算各卡池平均值和等级
     POOL_LEVEL_LST = {
         "limited_char": [74, 87, 99, 105, 120],
         "standard_char": [45, 52, 59, 65, 70],
         "standard_weapon": [45, 52, 59, 65, 70],
         "limited_weapon": [45, 52, 59, 65, 70],
     }
-
     for pt, pool_d in pools_data.items():
         if pool_d["rank_s_list"]:
-            _d = sum(pool_d["r_num"]) / len(pool_d["r_num"])
-            pool_d["avg"] = float(f"{_d:.2f}")
+            pool_d["avg"] = float(f"{sum(pool_d['r_num']) / len(pool_d['r_num']):.2f}")
         if pool_d["up_list"]:
-            _u = sum(pool_d["r_num"]) / len(pool_d["up_list"])
-            pool_d["avg_up"] = float(f"{_u:.2f}")
-
+            pool_d["avg_up"] = float(f"{sum(pool_d['r_num']) / len(pool_d['up_list']):.2f}")
         pool_d["level"] = 2
         lvl_lst = POOL_LEVEL_LST.get(pt, [45, 52, 59, 65, 70])
         if pool_d["avg_up"] != 0:
-            pool_d["level"] = _get_level_from_list(pool_d["avg_up"], lvl_lst)
+            pool_d["level"] = _get_level_from_list(int(pool_d["avg_up"]), lvl_lst)
         elif pool_d["avg"] != 0:
-            pool_d["level"] = _get_level_from_list(pool_d["avg"], lvl_lst)
+            pool_d["level"] = _get_level_from_list(int(pool_d["avg"]), lvl_lst)
 
-    # 计算布局尺寸
     oset = 280
     bset = 170
-
     _numlen = 0
-    for name in pools_data:
-        _num = len(pools_data[name]["rank_s_list"])
-        if _num == 0:
-            _numlen += 50
-        else:
-            _numlen += bset * ((_num - 1) // 5 + 1)
+    for pool_d in pools_data.values():
+        _num = len(pool_d["rank_s_list"])
+        _numlen += 50 if _num == 0 else bset * ((_num - 1) // 5 + 1)
 
     _header = 380
     footer = 50
-    pool_count = len(pools_data)
-    w, h = 1000, _header + pool_count * oset + _numlen + footer
-
-    if _XW_UID_AVAILABLE:
-        card_img = get_waves_bg(w, h)
-    else:
-        card_img = Image.new("RGB", (w, h), (25, 25, 35))
+    w, h = 1000, _header + len(pools_data) * oset + _numlen + footer
+    card_img = get_waves_bg(w, h) if _XW_UID_LOG_AVAILABLE else Image.new("RGBA", (w, h), (25, 25, 35))
     card_draw = ImageDraw.Draw(card_img)
 
-    # 加载纹理资源
-    if _XW_UID_AVAILABLE:
-        item_fg = Image.open(_XW_UID_TEXTURE_PATH / "char_bg.png").convert("RGBA")
-        up_icon = Image.open(_XW_UID_TEXTURE_PATH / "up_tag.png").convert("RGBA")
-        up_icon = up_icon.resize((68, 52))
-        level_path = _XW_UID_TEXTURE_PATH.parent / "texture2d"
-    else:
-        item_fg = None
-        up_icon = None
-        level_path = None
+    item_fg = None
+    up_icon = None
+    level_path = None
+    if _XW_UID_LOG_AVAILABLE:
+        char_bg_fp = _XW_UID_TEXTURE_PATH / "char_bg.png"
+        if char_bg_fp.exists():
+            item_fg = Image.open(char_bg_fp).convert("RGBA")
+        up_fp = _XW_UID_TEXTURE_PATH / "up_tag.png"
+        if up_fp.exists():
+            up_icon = Image.open(up_fp).convert("RGBA").resize((68, 52))
+        level_path = _XW_UID_TEXTURE_PATH
 
-    async def _draw_pic(item: Dict) -> Image.Image:
-        """绘制单个五星卡片"""
-        item_bg = Image.new("RGBA", (167, 170))
-        if item_fg:
-            item_fg_cp = item_fg.copy()
-            item_bg.paste(item_fg_cp, (0, 0), item_fg_cp)
+    def _draw_pic(item: Dict) -> Image.Image:
+        item_bg = Image.new("RGBA", (167, 170), (0, 0, 0, 0))
+        if item_fg is not None:
+            item_bg.paste(item_fg, (0, 0), item_fg)
 
-        item_temp = Image.new("RGBA", (167, 170))
+        item_temp = Image.new("RGBA", (167, 170), (0, 0, 0, 0))
         resource_id = item.get("resourceId", "")
-        item_type = item.get("resourceType", "角色")
-
         try:
-            if item_type == "武器":
-                if _XW_UID_AVAILABLE:
-                    item_icon = await get_square_weapon(resource_id)
-                    item_icon = item_icon.resize((130, 130)).convert("RGBA")
-                    item_temp.paste(item_icon, (22, 0), item_icon)
-            else:
-                if _XW_UID_AVAILABLE:
-                    item_icon = await get_square_avatar(resource_id)
-                    item_icon = await cropped_square_avatar(item_icon, 130)
-                    item_temp.paste(item_icon, (22, 0), item_icon)
-        except Exception:
+            if item.get("resourceType") == "武器" and _XW_UID_LOG_AVAILABLE:
+                icon = Image.open(get_square_weapon_path(resource_id)).convert("RGBA").resize((130, 130), Image.Resampling.LANCZOS)
+                item_temp.paste(icon, (22, 0), icon)
+            elif _XW_UID_LOG_AVAILABLE:
+                icon = Image.open(get_square_avatar_path(resource_id)).convert("RGBA")
+                icon = ImageOps.fit(icon, (130, 130), method=Image.Resampling.LANCZOS)
+                item_temp.paste(icon, (22, 0), icon)
+        except (OSError, ValueError):
             pass
 
         item_bg.paste(item_temp, (-2, -2), item_temp)
-
         gnum = item.get("gacha_num", 0)
-        if gnum >= 70:
-            gcolor = (230, 58, 58)
-        elif gnum <= 40:
-            gcolor = (43, 210, 43)
-        else:
-            gcolor = "white"
+        gcolor = (230, 58, 58) if gnum >= 70 else ((43, 210, 43) if gnum <= 40 else (255, 255, 255))
 
-        info_block = Image.new("RGBA", (137, 28), color=(255, 255, 255, 0))
-        info_block_draw = ImageDraw.Draw(info_block)
-        info_block_draw.rectangle([0, 0, 137, 28], fill=(0, 0, 0, int(0.6 * 255)))
-        if _XW_UID_AVAILABLE:
-            info_block_draw.text((65, 12), f"{gnum}抽", gcolor, waves_font_20, "mm")
-        else:
-            info_block_draw.text((65, 12), f"{gnum}抽", gcolor, ImageFont.load_default(), "mm")
+        info_block = Image.new("RGBA", (137, 28), (0, 0, 0, 0))
+        ib_draw = ImageDraw.Draw(info_block)
+        ib_draw.rectangle((0, 0, 137, 28), fill=(0, 0, 0, int(0.6 * 255)))
+        ib_draw.text((65, 12), f"{gnum}抽", gcolor, _font(20), "mm")
         item_bg.paste(info_block, (15, 130), info_block)
 
-        if item.get("is_up") and up_icon:
-            up_icon_cp = up_icon.copy()
-            item_bg.paste(up_icon_cp, (88, 3), up_icon_cp)
+        if item.get("is_up") and up_icon is not None:
+            item_bg.paste(up_icon, (88, 3), up_icon)
         return item_bg
 
     y = 0
     gindex = 0
-
     POOL_DISPLAY_NAMES = {
         "limited_char": "限定角色调谐",
         "limited_weapon": "限定武器调谐",
@@ -1280,93 +1122,89 @@ async def render_gacha_log_image(
 
     for pool_type, gacha_data in pools_data.items():
         if not gacha_data["rank_s_list"]:
-            gindex += 1
             continue
 
         title = Image.new("RGBA", (980, 250), (0, 0, 0, 0))
-        if _XW_UID_AVAILABLE and (level_path / "bar.png").exists():
-            title = Image.open(level_path / "bar.png").convert("RGBA")
+        bar_fp = level_path / "bar.png" if level_path is not None else None
+        if bar_fp is not None and bar_fp.exists():
+            title = Image.open(bar_fp).convert("RGBA")
         title_draw = ImageDraw.Draw(title)
-
-        remain_s = f"{gacha_data['remain']}"
-        avg_s = f"{gacha_data['avg']}"
-        avg_up_s = f"{gacha_data['avg_up']}"
-        total_s = f"{gacha_data['total']}"
-        level = gacha_data["level"]
-
         pool_display_name = POOL_DISPLAY_NAMES.get(pool_type, pool_type)
 
-        # 绘制标题栏信息
-        if _XW_UID_AVAILABLE:
-            title_draw.text((110, 80), pool_display_name, WHITE, waves_font_40, "lm")
-            title_draw.text((160, 178), avg_s, WHITE, waves_font_32, "mm")
-            title_draw.text((300, 178), avg_up_s, WHITE, waves_font_32, "mm")
-            title_draw.text((457, 178), total_s, WHITE, waves_font_32, "mm")
-            title_draw.text((380, 87), "已", WHITE, waves_font_23, "rm")
-            title_draw.text((410, 84), remain_s, (255, 80, 80), waves_font_40, "mm")
-            title_draw.text((530, 87), "抽未出金", WHITE, waves_font_23, "rm")
+        if _XW_UID_LOG_AVAILABLE:
+            title_draw.text((110, 80), pool_display_name, WHITE, _font(40), "lm")
+            title_draw.text((160, 178), f"{gacha_data['avg']}", WHITE, _font(32), "mm")
+            title_draw.text((300, 178), f"{gacha_data['avg_up']}", WHITE, _font(32), "mm")
+            title_draw.text((457, 178), f"{gacha_data['total']}", WHITE, _font(32), "mm")
+            title_draw.text((380, 87), "已", WHITE, _font(23), "rm")
+            title_draw.text((410, 84), str(gacha_data["remain"]), (255, 80, 80), _font(40), "mm")
+            title_draw.text((530, 87), "抽未出金", WHITE, _font(23), "rm")
 
-            # 等级图标
-            lvl_dir = level_path / str(level)
-            if lvl_dir.exists():
+            level = max(0, min(4, int(gacha_data["level"])))
+            lvl_dir = level_path / str(level) if level_path is not None else None
+            if lvl_dir is not None and lvl_dir.exists():
                 level_files = list(lvl_dir.iterdir())
                 if level_files:
-                    level_icon = Image.open(random.choice(level_files)).convert("RGBA")
-                    level_icon = level_icon.resize((140, 140)).convert("RGBA")
+                    level_icon = Image.open(random.choice(level_files)).convert("RGBA").resize((140, 140), Image.Resampling.LANCZOS)
                     title.paste(level_icon, (710, 51), level_icon)
-            tag = HOMO_TAG[level]
-            title_draw.text((783, 225), tag, WHITE, waves_font_24, "mm")
+            title_draw.text((783, 225), HOMO_TAG[level], WHITE, _font(24), "mm")
         else:
-            title_draw.text((50, 50), pool_display_name, WHITE, ImageFont.load_default(), "lm")
-            title_draw.text((300, 120), f"均{avg_s}抽 UP均{avg_up_s} 总{total_s} 已{remain_s}抽未出金", WHITE, ImageFont.load_default(), "lm")
+            title_draw.text((50, 50), pool_display_name, WHITE, _font(40), "lm")
 
         card_img.paste(title, (10, _header + y + gindex * oset), title)
         gindex += 1
 
-        s_list = gacha_data["rank_s_list"]
-        s_list.reverse()
-
+        s_list = list(reversed(gacha_data["rank_s_list"]))
         for idx, item in enumerate(s_list):
-            item_bg = await _draw_pic(item)
+            item_bg = _draw_pic(item)
             _x = 95 + 162 * (idx % 5)
             _y = _header + bset * (idx // 5) + y + gindex * oset
             card_img.paste(item_bg, (_x, _y), item_bg)
 
-        if s_list:
-            y += bset * ((len(s_list) - 1) // 5 + 1)
-        else:
-            y += 50
+        y += bset * ((len(s_list) - 1) // 5 + 1) if s_list else 50
 
-    # 顶部标题区
-    if _XW_UID_AVAILABLE:
-        # 签名码标题
+    if _XW_UID_LOG_AVAILABLE:
         title_layer = Image.new("RGBA", (1000, _header), (0, 0, 0, 0))
         title_draw = ImageDraw.Draw(title_layer)
         if signature_code:
-            title_draw.text((500, 30), f"模拟抽卡记录  特征码: {signature_code}", GOLD, waves_font_30, "mm")
+            title_draw.text((500, 30), f"模拟抽卡记录  特征码: {signature_code}", GOLD, _font(30), "mm")
         else:
-            title_draw.text((500, 30), "模拟抽卡记录", GOLD, waves_font_30, "mm")
+            title_draw.text((500, 30), "模拟抽卡记录", GOLD, _font(30), "mm")
         card_img.paste(title_layer, (0, 0), title_layer)
 
-        # 总统计
         total_5star = len(records)
         total_pulls = sum(r.get("pity_count", 0) for r in records) or 0
         avg_pity = round(total_pulls / total_5star, 1) if total_5star > 0 else 0
         up_count = len([r for r in records if r.get("is_up", False)])
-        stats_draw = ImageDraw.Draw(card_img)
-        stats_draw.text(
+        ImageDraw.Draw(card_img).text(
             (970, _header - 60),
             f"五星:{total_5star}  均{avg_pity}抽  UP:{up_count}",
-            GRAY, waves_font_20, "rm",
+            GRAY, _font(20), "rm",
         )
-    else:
-        card_draw.text((500, 50), "模拟抽卡记录", GOLD, ImageFont.load_default(), "mm")
-
-    if _XW_UID_AVAILABLE:
         card_img = add_footer(card_img, 600, 20)
-        card_img = await convert_img(card_img)
+    else:
+        card_draw.text((500, 50), "模拟抽卡记录", GOLD, _font(30), "mm")
 
-    buf = BytesIO()
-    card_img.save(buf, format="PNG", quality=95)
-    return buf.getvalue()
+    return card_img.convert("RGB")
 
+
+async def render_gacha_log_image(
+    records: List[Dict[str, Any]],
+    signature_code: str = "",
+) -> Optional[bytes]:
+    """
+    使用 PIL 渲染模拟抽卡记录（在 Core 渲染线程池执行）
+
+    Args:
+        records: 5星历史记录列表
+        signature_code: 用户特征码
+
+    Returns:
+        图片 bytes, 或 None (渲染失败)
+    """
+    try:
+        img = await _render_gacha_log_pil(records, signature_code)
+        return await convert_img(img)
+    except Exception as e:
+        logger.error(f"[模拟抽卡] 抽卡记录 PIL 渲染失败: {e}")
+        return None
