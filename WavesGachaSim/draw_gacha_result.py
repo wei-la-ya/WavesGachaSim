@@ -417,7 +417,8 @@ def _render_gacha_result_pil(
 
     _draw_title_with_shadow(canvas, pool_name, 960, 20)
 
-    code_text = f"UID: {display_uid}" if display_uid else (f"特征码: {signature_code}" if signature_code else "")
+    code_value = display_uid or signature_code
+    code_text = f"特征码: {code_value}" if code_value else ""
     if code_text:
         draw = ImageDraw.Draw(canvas)
         draw.text(
@@ -443,7 +444,7 @@ async def render_gacha_result(
         pool_name: 卡池名称
         signature_code: 用户特征码（右下角默认显示）
         draw_type: 抽卡类型 (1=单抽, 10=十连)
-        display_uid: 右下角优先显示的 XWUID 当前 UID，为空则用特征码
+        display_uid: 右下角优先显示的 XWUID 当前特征码（内部字段为 uid），为空则用插件特征码
 
     Returns:
         图片 bytes, 或 None (渲染失败)
