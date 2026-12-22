@@ -160,19 +160,6 @@
             opacity: 0.3;
         }
 
-        /* 头像 (右上角) */
-        .user-avatar {
-            position: absolute;
-            top: 10px;
-            right: 10px;
-            width: 120px;
-            height: 120px;
-            border-radius: 8px;
-            border: 2px solid rgba(255, 255, 255, 0.4);
-            z-index: 10;
-            object-fit: cover;
-        }
-
         /* 卡池名称 */
         .pool-name {
             position: absolute;
@@ -187,27 +174,10 @@
             z-index: 10;
         }
 
-        /* 特征码 (右下角) */
+        /* UID / 特征码 (右下角) */
         .user-code {
             position: absolute;
             bottom: 2px;
-            right: 15px;
-            font-size: 20px;
-            color: #ffffff;
-            font-weight: bold;
-            letter-spacing: -0.5px;
-            text-shadow:
-                -1px -1px 0 #000,
-                 1px -1px 0 #000,
-                -1px  1px 0 #000,
-                 1px  1px 0 #000;
-            z-index: 10;
-        }
-
-        /* 昵称 (特征码上方) */
-        .user-nickname {
-            position: absolute;
-            bottom: 26px;
             right: 15px;
             font-size: 20px;
             color: #ffffff;
@@ -226,11 +196,6 @@
     <div class="container {{ 'no-bg' if not bg_image else '' }}">
         <!-- 卡池名称 -->
         <div class="pool-name">{{ pool_name }}</div>
-
-        <!-- 头像 (右上角) -->
-        {% if avatar %}
-        <img class="user-avatar" src="{{ avatar }}">
-        {% endif %}
 
         <!-- 卡片区域 -->
         <div id="gacha" class="{{ 'single' if draw_type == 1 else '' }}">
@@ -262,11 +227,10 @@
             {% endfor %}
         </div>
 
-        <!-- 昵称和特征码 (右下角) -->
-        {% if signature_code %}
-        {% if nickname %}
-        <div class="user-nickname">{{ nickname }}</div>
-        {% endif %}
+        <!-- 右下角 UID（优先 XWUID 当前 UID，无则特征码） -->
+        {% if display_uid %}
+        <div class="user-code">UID: {{ display_uid }}</div>
+        {% elif signature_code %}
         <div class="user-code">特征码: {{ signature_code }}</div>
         {% endif %}
     </div>

@@ -375,13 +375,28 @@ def _find_image(name: str, item_type: str, resource_id: str = "") -> str:
     return ""
 
 
+async def get_xwuid_current_uid(user_id: str, bot_id: str) -> str:
+    """静默读取 XWUID 当前绑定 UID，未绑定或查询不可用时返回空串"""
+    if not user_id or not bot_id:
+        return ""
+    try:
+        from XutheringWavesUID.XutheringWavesUID.utils.database.models import WavesBind
+
+        uid = await WavesBind.get_uid_by_game(user_id, bot_id)
+    except Exception as e:
+        logger.debug(f"[模拟抽卡] 未读取到 XWUID 当前 UID: {e}")
+        return ""
+    if not uid or not uid.isdigit():
+        return ""
+    return uid
+
+
 async def render_gacha_result(
     results: List[Dict[str, Any]],
     pool_name: str,
     signature_code: str = "",
     draw_type: int = 10,
-    nickname: str = "",
-    avatar: str = "",
+    display_uid: str = "",
 ) -> Optional[bytes]:
     """
     渲染抽卡结果为图片
@@ -389,10 +404,9 @@ async def render_gacha_result(
     Args:
         results: 抽卡结果列表
         pool_name: 卡池名称
-        signature_code: 用户特征码
+        signature_code: 用户特征码（右下角默认显示）
         draw_type: 抽卡类型 (1=单抽, 10=十连)
-        nickname: 用户昵称
-        avatar: 用户头像URL
+        display_uid: 右下角优先显示的 XWUID 当前 UID，为空则用特征码
 
     Returns:
         图片 bytes, 或 None (渲染失败)
@@ -460,8 +474,7 @@ async def render_gacha_result(
         "total_count": len(results),
         "bg_image": bg_image,
         "signature_code": signature_code,
-        "nickname": nickname,
-        "avatar": avatar,
+        "display_uid": display_uid,
         "weapon_type_icons": weapon_type_icons,
         "element_type_icons": element_type_icons,
         "card_frames": card_frames,

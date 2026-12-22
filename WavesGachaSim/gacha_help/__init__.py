@@ -20,7 +20,7 @@ sv_gacha_help = SV(f"{PREFIX}模拟抽卡帮助")
 async def send_gacha_help(bot: Bot, ev: Event):
     """发送帮助图"""
     im = await get_help(ev.user_pm)
-    await bot.send(im)
+    await bot.send(im, at_sender=bool(ev.group_id))
 
 
 # 注册到全局帮助列表
