@@ -10,6 +10,7 @@ import asyncio
 from gsuid_core.sv import SV, get_plugin_available_prefix
 from gsuid_core.bot import Bot
 from gsuid_core.models import Event
+from gsuid_core.message_models import Button
 from gsuid_core.logger import logger
 from gsuid_core.segment import MessageSegment
 
@@ -25,6 +26,27 @@ from .draw_gacha_result import (
     get_xwuid_current_uid,
 )
 from .gacha_help.get_help import get_help
+
+class GachaSimButton(Button):
+    prefix = get_plugin_available_prefix("WavesGachaSim")
+
+
+def _pool_short_name(pool: dict) -> str:
+    up5 = pool.get("up", {}).get("5star", [])
+    if up5 and up5[0].get("name"):
+        return up5[0]["name"]
+    return pool.get("name", "未知").split(" · ")[0].strip() or "未知"
+
+
+def _build_switch_pool_buttons(char_pools: list, weapon_pools: list) -> list:
+    # 编号须与选池图一致：角色池从 1 起，武器池独立从 1 起
+    buttons: list[GachaSimButton] = []
+    for idx, pool in enumerate(char_pools, 1):
+        buttons.append(GachaSimButton(f"{idx}·{_pool_short_name(pool)}", f"切换卡池 {idx}"))
+    for idx, pool in enumerate(weapon_pools, 1):
+        buttons.append(GachaSimButton(f"武{idx}·{_pool_short_name(pool)}", f"切换武器卡池 {idx}"))
+    return buttons
+
 
 sv_gacha = SV("模拟抽卡V2", priority=1)
 
@@ -297,9 +319,10 @@ async def _do_draw(
                 start_index=1,
                 prefix=get_plugin_available_prefix("WavesGachaSim"),
             )
+            pool_buttons = _build_switch_pool_buttons(char_pools_show, weapon_pools_show)
 
             if img:
-                await bot.send(MessageSegment.image(img), at_sender=at_sender)
+                await bot.send_option(img, pool_buttons, at_sender=at_sender)
             else:
                 # 回退文本
                 pool_list = "当前有多个卡池可选：\n\n"
@@ -307,8 +330,7 @@ async def _do_draw(
                     up5_names = [item["name"] for item in p.get("up", {}).get("5star", [])]
                     pool_list += f"{i}. {p.get('name', '未知')} (UP: {'、'.join(up5_names)})\n"
                 pool_list += "\n请使用 `ww切换卡池 + 编号` 选择卡池后再抽卡~"
-                at_sender = True if ev.group_id else False
-                await bot.send(pool_list, at_sender)
+                await bot.send_option(pool_list, pool_buttons, at_sender=at_sender)
             return
 
         # 只有一个卡池时自动使用
@@ -468,8 +490,9 @@ async def switch_pool(bot: Bot, ev: Event):
             start_index=1,
             prefix=prefix,
         )
+        pool_buttons = _build_switch_pool_buttons(limited_char_pools, limited_weapon_pools)
         if img:
-            await bot.send(MessageSegment.image(img), at_sender=at_sender)
+            await bot.send_option(img, pool_buttons, at_sender=at_sender)
         else:
             pool_list_text = "**可选角色卡池列表：**\n\n"
             for i, p in enumerate(limited_char_pools, 1):
@@ -486,7 +509,7 @@ async def switch_pool(bot: Bot, ev: Event):
                 for i, p in enumerate(limited_weapon_pools, char_count + 1):
                     pool_list_text += f"{i}. {p.get('name', '未知')}\n"
                 pool_list_text += f"\n回复 `{prefix}切换武器卡池 + 编号` 选择武器池"
-            await bot.send(pool_list_text, at_sender)
+            await bot.send_option(pool_list_text, pool_buttons, at_sender=at_sender)
         return
 
     # 有参数 → 执行选择（角色池）
@@ -507,7 +530,11 @@ async def switch_pool(bot: Bot, ev: Event):
                 pool_name = p.get("name")
                 break
         await data_manager.set_selected_pool(uid, "limited_char", selected_pool)
-        await bot.send(f"已切换到 [限定角色] {pool_name}~", at_sender)
+        await bot.send_option(
+            f"已切换到 [限定角色] {pool_name}~",
+            [GachaSimButton("抽卡", "抽卡")],
+            at_sender=at_sender,
+        )
     else:
         await bot.send(f"未找到匹配 '{user_input}' 的角色卡池，请检查后重试~", at_sender)
 
@@ -546,8 +573,9 @@ async def switch_weapon_pool(bot: Bot, ev: Event):
             start_index=1,
             prefix=prefix,
         )
+        pool_buttons = _build_switch_pool_buttons(limited_char_pools, limited_weapon_pools)
         if img:
-            await bot.send(MessageSegment.image(img), at_sender=at_sender)
+            await bot.send_option(img, pool_buttons, at_sender=at_sender)
         else:
             pool_list_text = "**可选武器卡池列表：**\n\n"
             for i, p in enumerate(limited_weapon_pools, 1):
@@ -560,7 +588,7 @@ async def switch_weapon_pool(bot: Bot, ev: Event):
                 for i, p in enumerate(limited_char_pools, 1):
                     pool_list_text += f"{i}. {p.get('name', '未知')}\n"
                 pool_list_text += f"\n回复 `{prefix}切换卡池 + 编号` 选择角色池"
-            await bot.send(pool_list_text, at_sender)
+            await bot.send_option(pool_list_text, pool_buttons, at_sender=at_sender)
         return
 
     # 有参数 → 执行选择（武器池）
@@ -582,7 +610,11 @@ async def switch_weapon_pool(bot: Bot, ev: Event):
                 pool_name = p.get("name")
                 break
         await data_manager.set_selected_pool(uid, "limited_weapon", selected_pool)
-        await bot.send(f"已切换到 [限定武器] {pool_name}~", at_sender)
+        await bot.send_option(
+            f"已切换到 [限定武器] {pool_name}~",
+            [GachaSimButton("抽卡武器", "抽卡武器")],
+            at_sender=at_sender,
+        )
     else:
         await bot.send(f"未找到匹配 '{user_input}' 的武器卡池，请检查后重试~", at_sender)
 
@@ -706,8 +738,9 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str):
                 start_index=1,
                 prefix=get_plugin_available_prefix("WavesGachaSim"),
             )
+            pool_buttons = _build_switch_pool_buttons(char_pools_show, weapon_pools_show)
             if img:
-                await bot.send(MessageSegment.image(img), at_sender=bool(ev.group_id))
+                await bot.send_option(img, pool_buttons, at_sender=bool(ev.group_id))
             return
 
         if not pool:
