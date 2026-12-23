@@ -25,13 +25,13 @@ from .gacha_help import sync_sub_help, clear_sub_help  # noqa: E402
 from .pool_types import DrawItem, GachaPool  # noqa: E402
 from .data_manager import data_manager  # noqa: E402
 from .pool_manager import pool_manager  # noqa: E402
+from .xwuid_bridge import get_bound_game_uid  # noqa: E402
 from .gacha_service import gacha_service  # noqa: E402
 from .gacha_sim_config import GachaSimConfig  # noqa: E402
 from .draw_gacha_result import (  # noqa: E402
     format_text_result,
     render_pool_select,
     render_gacha_result,
-    get_xwuid_current_uid,
 )
 from .gacha_help.get_help import get_help  # noqa: E402
 
@@ -62,7 +62,7 @@ sv_gacha_admin = SV("模拟抽卡V2管理", priority=1, pm=0)
 
 
 @sv_gacha.on_fullmatch(("模拟抽卡帮助",), block=True)
-async def send_gacha_help(bot: Bot, ev: Event):
+async def send_gacha_help(bot: Bot, ev: Event) -> None:
     """发送图片版帮助"""
     await bot.send_option(await get_help(ev.user_pm), [], at_sender=bool(ev.group_id))
 
@@ -252,6 +252,17 @@ async def _on_start_update_pool_options() -> None:
     task.add_done_callback(_pool_options_tasks.discard)
 
 
+@on_core_start
+async def _on_start_cleanup_daily_counts() -> None:
+    """启动或热重载后清理历史每日计数行，避免计数表无限增长"""
+    try:
+        deleted = await data_manager.cleanup_old_daily_counts()
+        if deleted:
+            logger.info(f"[模拟抽卡] 已清理 {deleted} 行历史每日计数")
+    except Exception as e:
+        logger.warning(f"[模拟抽卡] 清理历史每日计数失败: {e}")
+
+
 async def _do_draw(
     bot: Bot,
     ev: Event,
@@ -362,71 +373,63 @@ async def _do_draw(
             count=count,
         )
 
-        # 保存保底数据
-        await data_manager.save_pity_data(uid, pool_type, pity_data)
-
-        # 更新每日计数
-        await data_manager.add_daily_count(uid, pool_type, count)
-
         # 获取用户特征码（首次抽卡自动生成）
         signature_code = await data_manager.get_signature(uid)
         if not signature_code:
             signature_code = await data_manager.generate_signature(uid)
 
         # 渲染图片结果（右下角优先显示 XWUID 当前特征码，右上角显示累计抽数与出金抽数）
-        display_uid = await get_xwuid_current_uid(uid, ev.bot_id)
+        display_uid = await get_bound_game_uid(uid, ev.bot_id)
         img = await render_gacha_result(
             results,
-            pool.get("name", "未知卡池"),
+            pool["name"],
             signature_code=signature_code,
             draw_type=count,
             display_uid=display_uid,
             pity_after=int(pity_data["current_count"]),
         )
 
-        # 检查文本回退配置
+        # 保存保底与计数放在确定能出结果之后：渲染失败且关闭文本回退时不扣次、不存保底
         text_fallback = GachaSimConfig.get_config("GachaSimTextFallback").data
         if img:
+            await data_manager.save_pity_data(uid, pool_type, pity_data)
+            await data_manager.add_daily_count(uid, pool_type, count)
             await bot.send(MessageSegment.image(img), at_sender=at_sender)
         elif text_fallback:
-            text_result = format_text_result(
-                results,
-                pool.get("name", "未知卡池"),
-                signature_code,
-            )
-            at_sender = True if ev.group_id else False
+            text_result = format_text_result(results, pool["name"], signature_code)
+            await data_manager.save_pity_data(uid, pool_type, pity_data)
+            await data_manager.add_daily_count(uid, pool_type, count)
             await bot.send(text_result, at_sender)
         else:
-            at_sender = True if ev.group_id else False
-            await bot.send("图片渲染失败", at_sender)
+            await bot.send("图片渲染失败，本次未扣除抽卡次数", at_sender)
 
 
 @sv_gacha.on_fullmatch(("抽卡",), block=True)
-async def draw_limited_char_10(bot: Bot, ev: Event):
+async def draw_limited_char_10(bot: Bot, ev: Event) -> None:
     """限定角色十连抽"""
     await _do_draw(bot, ev, "limited_char", 10)
 
 
 @sv_gacha.on_fullmatch(("抽卡武器",), block=True)
-async def draw_limited_weapon_10(bot: Bot, ev: Event):
+async def draw_limited_weapon_10(bot: Bot, ev: Event) -> None:
     """限定武器十连抽"""
     await _do_draw(bot, ev, "limited_weapon", 10)
 
 
 @sv_gacha.on_fullmatch(("抽卡常驻",), block=True)
-async def draw_standard_char_10(bot: Bot, ev: Event):
+async def draw_standard_char_10(bot: Bot, ev: Event) -> None:
     """常驻角色十连抽"""
     await _do_draw(bot, ev, "standard_char", 10)
 
 
 @sv_gacha.on_fullmatch(("抽卡常驻武器",), block=True)
-async def draw_standard_weapon_10(bot: Bot, ev: Event):
+async def draw_standard_weapon_10(bot: Bot, ev: Event) -> None:
     """常驻武器十连抽"""
     await _do_draw(bot, ev, "standard_weapon", 10)
 
 
 @sv_gacha.on_command(("切换卡池",), block=True)
-async def switch_pool(bot: Bot, ev: Event):
+async def switch_pool(bot: Bot, ev: Event) -> None:
     """切换角色卡池 - 无参数展示列表（角色+武器合并），有参数执行选择"""
     uid = ev.user_id
     user_input = ev.text.strip() if ev.text else ""
@@ -509,7 +512,7 @@ async def switch_pool(bot: Bot, ev: Event):
 
 
 @sv_gacha.on_command(("切换武器卡池",), block=True)
-async def switch_weapon_pool(bot: Bot, ev: Event):
+async def switch_weapon_pool(bot: Bot, ev: Event) -> None:
     """切换武器卡池 - 无参数展示合并列表（角色+武器），有参数执行选择"""
     uid = ev.user_id
     user_input = ev.text.strip() if ev.text else ""
@@ -594,7 +597,7 @@ async def switch_weapon_pool(bot: Bot, ev: Event):
 
 
 @sv_gacha_admin.on_command(("更新卡池",), block=True)
-async def update_pools(bot: Bot, ev: Event):
+async def update_pools(bot: Bot, ev: Event) -> None:
     if ev.user_pm > 0:
         return
 
@@ -617,7 +620,7 @@ async def update_pools(bot: Bot, ev: Event):
 
 # ==================== 绑定特征码 ====================
 @sv_gacha.on_command(("模拟绑定",), block=True)
-async def bind_signature(bot: Bot, ev: Event):
+async def bind_signature(bot: Bot, ev: Event) -> None:
     """绑定用户特征码"""
     uid = ev.user_id
     user_input = (ev.text or "").strip()
@@ -763,7 +766,7 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str) 
         if not signature_code:
             signature_code = await data_manager.generate_signature(uid)
 
-        display_uid = await get_xwuid_current_uid(uid, ev.bot_id)
+        display_uid = await get_bound_game_uid(uid, ev.bot_id)
 
         # 并发渲染所有图片
         async def render_one(idx: int, results: list[DrawItem], pity_after: int) -> tuple[int, Optional[bytes]]:
@@ -844,7 +847,7 @@ def _parse_bailian_arg(text: str) -> tuple[str, str]:
 
 
 @sv_gacha.on_command(("抽卡百连",), block=True)
-async def draw_bailian(bot: Bot, ev: Event):
+async def draw_bailian(bot: Bot, ev: Event) -> None:
     """百连抽卡 - 连续10次十连，支持武器/常驻池"""
     if not GachaSimConfig.get_config("GachaSimEnableBailian").data:
         await bot.send("百连功能未开启，可在 Web 配置中开启「百连功能开关」", at_sender=bool(ev.group_id))
@@ -854,7 +857,7 @@ async def draw_bailian(bot: Bot, ev: Event):
 
 
 @sv_gacha.on_fullmatch(("抽卡百连武器", "抽卡百连常驻", "抽卡百连常驻武器"), block=True)
-async def draw_bailian_fullmatch(bot: Bot, ev: Event):
+async def draw_bailian_fullmatch(bot: Bot, ev: Event) -> None:
     """百连抽卡 - 不带空格的写法"""
     if not GachaSimConfig.get_config("GachaSimEnableBailian").data:
         await bot.send("百连功能未开启，可在 Web 配置中开启「百连功能开关」", at_sender=bool(ev.group_id))

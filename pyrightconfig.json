@@ -5,10 +5,12 @@
   "venv": ".venv",
   "extraPaths": [
     "../../..",
+    "../..",
     ".."
   ],
   "include": [
-    "WavesGachaSim"
+    "WavesGachaSim",
+    "tests"
   ],
   "exclude": [
     "**/__pycache__"

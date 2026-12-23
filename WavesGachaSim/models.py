@@ -4,8 +4,8 @@ import uuid
 from typing import Optional
 from datetime import date
 
-from sqlmodel import Field, col, select
-from sqlalchemy import UniqueConstraint, and_, update, inspect as sa_inspect
+from sqlmodel import Field, SQLModel, col, select
+from sqlalchemy import Index, UniqueConstraint, and_, delete, update, inspect as sa_inspect
 from sqlalchemy.engine import Connection, CursorResult
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -245,6 +245,13 @@ class GachaSimDaily(BaseIDModel, table=True):
                 )
             )
 
+    @classmethod
+    @with_session
+    async def delete_before(cls, session: AsyncSession, cutoff: str) -> int:
+        """删除早于 cutoff（YYYY-MM-DD）的历史每日计数行"""
+        result = await session.execute(delete(cls).where(col(cls.date) < cutoff))
+        return result.rowcount if isinstance(result, CursorResult) else 0
+
 
 class GachaSimSignature(BaseIDModel, table=True):
     """用户特征码表"""
@@ -295,6 +302,62 @@ class GachaSimSignature(BaseIDModel, table=True):
         stmt = select(cls).where(col(cls.signature_code) == code)
         result = await session.execute(stmt)
         return result.scalars().first() is not None
+
+
+_QUERY_INDEX_SPECS = (
+    ("gachasimpity", "ix_gachasimpity_user_pool", ("user_id", "pool_type")),
+    ("gachasimpool", "ix_gachasimpool_user_pool", ("user_id", "pool_type")),
+    ("gachasimdaily", "ix_gachasimdaily_user_pool_date", ("user_id", "pool_type", "date")),
+    ("gachasimsignature", "ix_gachasimsignature_user_id", ("user_id",)),
+)
+
+
+def _string_tuple(raw: object) -> Optional[tuple[str, ...]]:
+    if not isinstance(raw, list) or not raw:
+        return None
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            return None
+        out.append(item)
+    return tuple(out)
+
+
+@on_core_start_before(priority=-85)
+async def _ensure_query_indexes() -> None:
+    """在 create_all(-90) 后补齐查询索引；按列组判重，存量表与热重载均幂等"""
+    from gsuid_core.utils.database import base_models as db_base
+
+    engine = db_base.engine
+    if not isinstance(engine, AsyncEngine):
+        return
+
+    def _create_indexes_sync(conn: Connection) -> None:
+        insp = sa_inspect(conn)
+        table_names = set(insp.get_table_names())
+        for table_name, index_name, columns in _QUERY_INDEX_SPECS:
+            if table_name not in table_names:
+                continue
+            covered: set[tuple[str, ...]] = set()
+            for row in insp.get_indexes(table_name):
+                cols = _string_tuple(row.get("column_names"))
+                if cols:
+                    covered.add(cols)
+            for uc in insp.get_unique_constraints(table_name):
+                cols = _string_tuple(uc.get("column_names"))
+                if cols:
+                    covered.add(cols)
+            if columns in covered:
+                continue
+            table = SQLModel.metadata.tables.get(table_name)
+            if table is None:
+                continue
+            idx = Index(index_name, *(table.c[c] for c in columns))
+            idx.create(bind=conn, checkfirst=True)
+            logger.info(f"[模拟抽卡] 已补建索引 {index_name} ON {table_name}")
+
+    async with engine.begin() as conn:
+        await conn.run_sync(_create_indexes_sync)
 
 
 @site.register_admin

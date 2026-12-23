@@ -45,11 +45,14 @@ git clone https://github.com/wei-la-ya/WavesGachaSim.git
 ```
 
 本插件**必装依赖 XutheringWavesUID**（已在 `pyproject.toml` 的 `[tool.gsuid] require_plugins` 中声明）：通过商店安装本插件或启动 Core 时，框架会自动补装 XWUID，并按依赖拓扑顺序先加载 XWUID 再加载本插件。
-卡池列表从 `https://wh.loping151.site` 获取，封面图来自库街区 CDN（`*.kurobbs.com`）。角色元素与武器类型通过 XWUID 公开的模型接口（`get_char_model` / `get_weapon_model`）实时查询，不直接读取 XWUID 的 `data/` 目录文件，也无需手动维护角色/武器映射表；立绘优先使用插件内置 `texture2d`，缺失时回退 XWUID 资源。
+卡池列表从 `https://wh.loping151.site`（个人维护的卡池接口，非库洛官方域名）获取；封面图来自库洛官方 CDN（`*.kurobbs.com`、`*.kurogame.com`，仅允许 https 白名单域名）。角色元素与武器类型通过 XWUID 的模型接口（`get_char_model` / `get_weapon_model`）实时查询，不读取 XWUID `data/` 下的 JSON 配置；立绘优先使用插件内置 `texture2d`，未内置的立绘/武器图标只读回退 XWUID 本地资源目录，仍无图时显示名称占位。
 
 版本与使用范围说明：
 - 开启 `GachaSimInjectHelp`（把模拟抽卡帮助附加到 XWUID 帮助图）需要包含 commit `d58516e5` 及以上的 gsuid_core 版本；未包含该接口的 Core 会自动跳过挂载，不影响其他功能。Web 修改该开关后需重载本插件生效。
 - 本插件面向单平台使用（同平台多 Bot 可用）：保底、选池与特征码数据未按 `bot_id` 隔离，跨平台使用相同 `user_id` 会共享数据。
+- 卡池上下架时间按北京时间（UTC+8）判断，不受服务器本地时区影响；卡池列表每日首次使用时自动从接口刷新，接口失败或断网时沿用本地缓存兜底，也可发 `ww更新卡池` 强制刷新。
+- 跨插件依赖说明：对 XWUID 的查询统一封装在 `WavesGachaSim/xwuid_bridge.py`（通过 Core 规范包路径 `plugins.XutheringWavesUID...` 惰性调用，不重复执行 XWUID 入口）。若 XWUID 后续版本重构内部接口导致调用失败，对应元素/类型图标、立绘回退或特征码显示会自动降级，不影响抽卡与保底计算。
+- 每日计数历史行仅保留近 7 天，启动或热重载时自动清理；十连与百连在图片完全无法生成且关闭 `GachaSimTextFallback` 时不扣次数、不保存保底。
 
 ## ⚙️ 配置说明
 
@@ -58,45 +61,50 @@ git clone https://github.com/wei-la-ya/WavesGachaSim.git
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `GachaSimEnabled` | ✅ 开启 | 模拟抽卡总开关 |
-| `GachaSimDailyLimit` | 300 | 每日抽卡次数上限（0 为无限制） |
-| `GachaSimMasterUnlimited` | ✅ 开启 | 主人（pm=0）无限抽取 |
+| `GachaSimDailyLimit` | 300 | 每个用户每天每种卡池类型的抽数上限（0 为无限制） |
+| `GachaSimMasterUnlimited` | ✅ 开启 | 主人（pm=0）不受每日抽卡次数限制 |
 | `GachaSimEnableBailian` | ❌ 关闭 | 百连功能开关（开启会增加渲染压力，谨慎开启） |
 | `GachaSimBailianMerge` | ✅ 开启 | 百连结果使用合并转发发送（关闭则拼成一条多图消息） |
-| `GachaSimTextFallback` | ✅ 开启 | 渲染失败时使用文本回退 |
-| `GachaSimPoolMode` | 跟随接口 | 卡池选择模式（跟随接口 / 手动指定） |
-| `GachaSimManualPool1` | 空 | 手动指定模式下的卡池 1（填 UP 角色名，留空用当期 UP） |
-| `GachaSimManualPool2` | 空 | 手动指定模式下的卡池 2（留空不启用） |
-| `GachaSimManualPool3` | 空 | 手动指定模式下的卡池 3（留空不启用） |
-| `GachaSimUserSwitchAll` | ✅ 开启 | 用户可切换全部卡池（关闭则仅限配置范围内） |
+| `GachaSimTextFallback` | ✅ 开启 | 渲染失败时回退为纯文本；关闭且结果完全无法生成时不扣次数、不存保底 |
+| `GachaSimPoolMode` | 跟随接口 | 卡池选择模式（跟随接口 / 手动指定；手动指定只在当期未过期卡池中匹配下方角色名） |
+| `GachaSimManualPool1` | 空 | 手动指定模式下的卡池 1（填 UP 角色名，仅匹配当期未过期卡池，留空用当期 UP） |
+| `GachaSimManualPool2` | 空 | 手动指定模式下的卡池 2（仅匹配当期未过期卡池，留空不启用） |
+| `GachaSimManualPool3` | 空 | 手动指定模式下的卡池 3（仅匹配当期未过期卡池，留空不启用） |
+| `GachaSimUserSwitchAll` | ✅ 开启 | 开启用户可切全部当期限定池；关闭仅限手动指定范围（手动配置均未命中当期池时回退全部当期池） |
 | `GachaSimInjectHelp` | ❌ 关闭 | 把模拟抽卡帮助挂载到 XWUID 帮助图（需含 `d58516e5`+ 的 Core 与 XWUID；Web 修改后重载本插件生效） |
 
 ## 📂 项目结构
 
 ```
 WavesGachaSim/
-├── __init__.py                 # 插件入口
-├── pyproject.toml              # 项目配置
+├── __init__.py                 # 外层入口声明
+├── __nest__.py                 # 嵌套加载声明
+├── pyproject.toml              # 项目配置（含 require_plugins 依赖声明）
 ├── README.md                   # 用户文档
+├── LICENSE                     # GPL-3.0 许可证全文
 ├── ICON.png                    # 插件图标
+├── tests/                      # 离线单元测试（pytest）
 └── WavesGachaSim/
     ├── __init__.py             # 命令处理逻辑
-    ├── gacha_service.py       # 抽卡核心算法
-    ├── pool_manager.py        # 卡池管理
-    ├── data_manager.py        # 数据层封装
-    ├── models.py              # 数据库模型
-    ├── api.py                 # API 请求
-    ├── draw_gacha_result.py   # 图片渲染
-    ├── gacha_sim_config.py    # 配置项
+    ├── pool_types.py           # 共享 TypedDict 与卡池结构
+    ├── xwuid_bridge.py         # XWUID 跨插件接口统一桥接
+    ├── version.py              # 版本号
+    ├── gacha_service.py        # 抽卡核心算法
+    ├── pool_manager.py         # 卡池管理
+    ├── data_manager.py         # 数据层封装
+    ├── models.py               # 数据库模型与索引迁移
+    ├── api.py                  # API 请求
+    ├── draw_gacha_result.py    # 图片渲染
+    ├── gacha_sim_config.py     # 配置项
     ├── gacha_help/
-    │   ├── help.json          # 帮助信息
-    │   └── get_help.py        # 帮助图生成
+    │   ├── help.json           # 帮助信息
+    │   └── get_help.py         # 帮助图生成
     ├── config/
     │   ├── standard_pools.json # 常驻池配置
-    │   └── weapons_3star.json # 3星武器列表
+    │   └── weapons_3star.json  # 3星武器列表
     ├── templates/assets/       # 卡框与图标素材
-    └── texture2d/             # 图片素材
+    └── texture2d/              # 内置图片素材
 ```
-
 
 ## 🤝 致谢
 

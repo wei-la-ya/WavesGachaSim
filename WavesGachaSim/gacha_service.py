@@ -49,24 +49,6 @@ class GachaService:
             # 80抽硬保底
             return 1.0
 
-    @staticmethod
-    def normalize_pool_type(pool_type: str) -> str:
-        """标准化卡池类型: limited_char_xxx → limited_char"""
-        if pool_type.startswith("limited_char"):
-            return "limited_char"
-        elif pool_type.startswith("limited_weapon"):
-            return "limited_weapon"
-        elif pool_type.startswith("standard_char"):
-            return "standard_char"
-        elif pool_type.startswith("standard_weapon"):
-            return "standard_weapon"
-        return pool_type
-
-    @staticmethod
-    def get_pool_group(pool_id: str) -> str:
-        """获取卡池分组（用于每日限制计数）"""
-        return GachaService.normalize_pool_type(pool_id)
-
     def draw_5star(
         self,
         pool: GachaPool,

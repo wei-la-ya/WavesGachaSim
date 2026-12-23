@@ -3,6 +3,7 @@
 import json
 from typing import Dict, Tuple, Optional
 from pathlib import Path
+from importlib.util import find_spec
 
 from PIL import Image
 
@@ -17,10 +18,25 @@ ICON = Path(__file__).parent.parent.parent / "ICON.png"
 HELP_DATA = Path(__file__).parent / "help.json"
 ICON_PATH = Path(__file__).parent / "icon_path"
 
-XWUID_HELP_PATH = (
-    Path(__file__).parent.parent.parent.parent / "XutheringWavesUID" / "XutheringWavesUID" / "wutheringwaves_help"
-)
-TEXT_PATH = XWUID_HELP_PATH / "texture2d"
+
+def _resolve_xwuid_text_dir() -> Optional[Path]:
+    """优先从已加载的 XWUID 包 spec 定位背景素材目录，回退兄弟目录相对路径"""
+    try:
+        spec = find_spec("plugins.XutheringWavesUID.XutheringWavesUID")
+    except Exception:
+        spec = None
+    if spec is not None and spec.origin:
+        candidate = Path(spec.origin).parent / "wutheringwaves_help" / "texture2d"
+        if candidate.is_dir():
+            return candidate
+    legacy = (
+        Path(__file__).resolve().parents[3]
+        / "XutheringWavesUID"
+        / "XutheringWavesUID"
+        / "wutheringwaves_help"
+        / "texture2d"
+    )
+    return legacy if legacy.is_dir() else None
 
 
 def get_help_data() -> Dict[str, PluginHelp]:
@@ -44,12 +60,15 @@ def _load_help_images() -> Tuple[
     Optional[Image.Image],
 ]:
     plugin_icon = _load_rgba(ICON) or Image.new("RGBA", (128, 128), (40, 40, 60, 255))
+    text_dir = _resolve_xwuid_text_dir()
+    if text_dir is None:
+        return plugin_icon, None, None, None, None
     return (
         plugin_icon,
-        _load_rgba(TEXT_PATH / "banner_bg.jpg"),
-        _load_rgba(TEXT_PATH / "bg.jpg"),
-        _load_rgba(TEXT_PATH / "cag_bg.png"),
-        _load_rgba(TEXT_PATH / "item.png"),
+        _load_rgba(text_dir / "banner_bg.jpg"),
+        _load_rgba(text_dir / "bg.jpg"),
+        _load_rgba(text_dir / "cag_bg.png"),
+        _load_rgba(text_dir / "item.png"),
     )
 
 

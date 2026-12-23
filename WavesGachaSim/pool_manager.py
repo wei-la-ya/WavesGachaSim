@@ -6,27 +6,15 @@ import uuid
 import asyncio
 from typing import Dict, List, Optional
 from pathlib import Path
-from datetime import date, datetime
-from dataclasses import dataclass
+from datetime import datetime, timezone, timedelta
 
 from gsuid_core.pool import to_thread
 from gsuid_core.logger import logger
 from gsuid_core.data_store import get_res_path
 
 from .api import fetch_pool_list
-from .pool_types import PoolItem, GachaPool
-
-try:
-    from XutheringWavesUID.XutheringWavesUID.utils.name_convert import (
-        char_name_to_char_id,
-        weapon_name_to_weapon_id,
-    )
-    from XutheringWavesUID.XutheringWavesUID.wutheringwaves_up.model import WavesPool
-except ImportError as e:
-    logger.warning(f"[模拟抽卡] 导入依赖失败: {e}")
-    WavesPool = None
-    char_name_to_char_id = None
-    weapon_name_to_weapon_id = None
+from .pool_types import PoolItem, GachaPool, RawPoolFields
+from .xwuid_bridge import char_name_to_id, parse_waves_pool, weapon_name_to_id
 
 CONFIG_DIR = Path(__file__).parent / "config"
 
@@ -38,19 +26,12 @@ POOL_PIC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 STANDARD_5STAR_CHARACTERS = ["鉴心", "卡卡罗", "维里奈", "凌阳", "安可"]
 
+_BEIJING_TZ = timezone(timedelta(hours=8))
 
-@dataclass(frozen=True)
-class _RawPoolFields:
-    pool_type: str
-    five_ids: List[str]
-    five_names: List[str]
-    four_ids: List[str]
-    four_names: List[str]
-    name: str
-    title: str
-    start_time: str
-    end_time: str
-    pic: str
+
+def _beijing_now() -> datetime:
+    """API 卡池上下架时间按北京时间（UTC+8）解释，不受服务器本地时区影响"""
+    return datetime.now(_BEIJING_TZ).replace(tzinfo=None)
 
 
 def _as_str_dict(obj: object) -> Optional[Dict[str, object]]:
@@ -146,31 +127,15 @@ def _normalize_standard_pools(obj: object) -> Dict[str, Dict[str, List[str]]]:
     return result
 
 
-def _parse_api_pool_fields(raw: Dict[str, object]) -> Optional[_RawPoolFields]:
-    wp = None
-    if WavesPool is not None:
-        try:
-            wp = WavesPool.model_validate(raw)
-        except Exception:
-            wp = None
-    if wp is not None:
-        return _RawPoolFields(
-            pool_type=wp.pool_type,
-            five_ids=list(wp.five_star_ids),
-            five_names=list(wp.five_star_names),
-            four_ids=list(wp.four_star_ids),
-            four_names=list(wp.four_star_names),
-            name=wp.name,
-            title=wp.title,
-            start_time=wp.start_time,
-            end_time=wp.end_time,
-            pic=wp.pic,
-        )
+def _parse_api_pool_fields(raw: Dict[str, object]) -> Optional[RawPoolFields]:
+    wp_fields = parse_waves_pool(raw)
+    if wp_fields is not None:
+        return wp_fields
 
     pool_type_raw = _str_field(raw, "pool_type")
     if pool_type_raw not in ("角色活动唤取", "角色联动唤取", "武器活动唤取", "武器联动唤取"):
         return None
-    return _RawPoolFields(
+    return RawPoolFields(
         pool_type=pool_type_raw,
         five_ids=_str_list_field(raw, "five_star_ids"),
         five_names=_str_list_field(raw, "five_star_names"),
@@ -269,7 +234,7 @@ class PoolManager:
 
     async def fetch_current_pools(self, force: bool = False) -> List[GachaPool]:
         """从 API 获取当期卡池并缓存一天；空结果或接口失败保留旧缓存"""
-        today = date.today().strftime("%Y-%m-%d")
+        today = _beijing_now().strftime("%Y-%m-%d")
 
         if not force and self._cached_limited_pools is not None and self._cache_date == today:
             return self._cached_limited_pools
@@ -321,17 +286,14 @@ class PoolManager:
                 std5: List[PoolItem] = []
                 if ptype == "limited_char":
                     for name in STANDARD_5STAR_CHARACTERS:
-                        rid = char_name_to_char_id(name) if char_name_to_char_id else ""
-                        std5.append({"name": name, "type": "character", "resource_id": rid or ""})
+                        std5.append({"name": name, "type": "character", "resource_id": char_name_to_id(name)})
 
                 sp = self._load_standard_pools().get("character" if ptype == "limited_char" else "weapon", {})
                 std4: List[PoolItem] = []
                 for n in sp.get("4star_characters", []):
-                    rid = char_name_to_char_id(n) if char_name_to_char_id else ""
-                    std4.append({"name": n, "type": "character", "resource_id": rid or ""})
+                    std4.append({"name": n, "type": "character", "resource_id": char_name_to_id(n)})
                 for n in sp.get("4star_weapons", []):
-                    rid = weapon_name_to_weapon_id(n) if weapon_name_to_weapon_id else ""
-                    std4.append({"name": n, "type": "weapon", "resource_id": rid or ""})
+                    std4.append({"name": n, "type": "weapon", "resource_id": weapon_name_to_id(n)})
 
                 display_name = fields.name
                 if not display_name and fields.five_names:
@@ -372,7 +334,7 @@ class PoolManager:
 
     async def get_current_limited_char_pools(self) -> List[GachaPool]:
         pools = await self.fetch_current_pools()
-        now = datetime.now()
+        now = _beijing_now()
         result: List[GachaPool] = []
         for p in pools:
             if p["type"] != "limited_char":
@@ -390,7 +352,7 @@ class PoolManager:
 
     async def get_current_limited_weapon_pools(self) -> List[GachaPool]:
         pools = await self.fetch_current_pools()
-        now = datetime.now()
+        now = _beijing_now()
         result: List[GachaPool] = []
         for p in pools:
             if p["type"] != "limited_weapon":
@@ -408,11 +370,15 @@ class PoolManager:
 
     def get_standard_char_pool(self) -> GachaPool:
         sp = self._load_standard_pools().get("character", {})
-        std5: List[PoolItem] = [{"name": n, "type": "character", "resource_id": ""} for n in sp.get("5star", [])]
-        std4_c: List[PoolItem] = [
-            {"name": n, "type": "character", "resource_id": ""} for n in sp.get("4star_characters", [])
+        std5: List[PoolItem] = [
+            {"name": n, "type": "character", "resource_id": char_name_to_id(n)} for n in sp.get("5star", [])
         ]
-        std4_w: List[PoolItem] = [{"name": n, "type": "weapon", "resource_id": ""} for n in sp.get("4star_weapons", [])]
+        std4_c: List[PoolItem] = [
+            {"name": n, "type": "character", "resource_id": char_name_to_id(n)} for n in sp.get("4star_characters", [])
+        ]
+        std4_w: List[PoolItem] = [
+            {"name": n, "type": "weapon", "resource_id": weapon_name_to_id(n)} for n in sp.get("4star_weapons", [])
+        ]
 
         return {
             "id": "standard_char",
@@ -426,10 +392,14 @@ class PoolManager:
 
     def get_standard_weapon_pool(self) -> GachaPool:
         sp = self._load_standard_pools().get("weapon", {})
-        std5: List[PoolItem] = [{"name": n, "type": "weapon", "resource_id": ""} for n in sp.get("5star", [])]
-        std4_w: List[PoolItem] = [{"name": n, "type": "weapon", "resource_id": ""} for n in sp.get("4star_weapons", [])]
+        std5: List[PoolItem] = [
+            {"name": n, "type": "weapon", "resource_id": weapon_name_to_id(n)} for n in sp.get("5star", [])
+        ]
+        std4_w: List[PoolItem] = [
+            {"name": n, "type": "weapon", "resource_id": weapon_name_to_id(n)} for n in sp.get("4star_weapons", [])
+        ]
         std4_c: List[PoolItem] = [
-            {"name": n, "type": "character", "resource_id": ""} for n in sp.get("4star_characters", [])
+            {"name": n, "type": "character", "resource_id": char_name_to_id(n)} for n in sp.get("4star_characters", [])
         ]
 
         return {

@@ -20,32 +20,13 @@ from gsuid_core.utils.fonts.fonts import core_font
 from gsuid_core.utils.image.convert import convert_img
 
 from .pool_types import DrawItem, GachaPool
-
-try:
-    from XutheringWavesUID.XutheringWavesUID.utils.name_convert import (
-        char_name_to_char_id,
-        weapon_name_to_weapon_id,
-    )
-    from XutheringWavesUID.XutheringWavesUID.utils.ascension.char import get_char_model
-    from XutheringWavesUID.XutheringWavesUID.utils.ascension.weapon import (
-        get_weapon_id,
-        get_weapon_model,
-    )
-    from XutheringWavesUID.XutheringWavesUID.utils.resource.RESOURCE_PATH import (
-        AVATAR_PATH,
-        WEAPON_PATH,
-        ROLE_PILE_PATH,
-    )
-except ImportError as e:
-    logger.warning(f"[模拟抽卡] XutheringWavesUID 接口导入失败，对应资源将降级: {e}")
-    ROLE_PILE_PATH = None
-    WEAPON_PATH = None
-    AVATAR_PATH = None
-    char_name_to_char_id = None
-    weapon_name_to_weapon_id = None
-    get_char_model = None
-    get_weapon_model = None
-    get_weapon_id = None
+from .xwuid_bridge import (
+    weapon_type_id,
+    char_name_to_id,
+    char_attribute_id,
+    weapon_name_to_id,
+    external_image_candidates,
+)
 
 # 资源目录
 PLUGIN_DIR = Path(__file__).parent
@@ -75,73 +56,29 @@ _ATTRIBUTE_ID_TO_ELEMENT = {
 }
 
 
-@lru_cache(maxsize=512)
-def _char_attr_by_id(char_id: str) -> int:
-    """按角色 ID 调 XWUID get_char_model 获取 attributeId（ID 对应属性固定不变，按 ID 缓存）"""
-    if not char_id or get_char_model is None:
-        return 0
-    try:
-        model = get_char_model(char_id)
-    except Exception as e:
-        logger.debug(f"[模拟抽卡] XWUID get_char_model({char_id}) 查询失败: {e}")
-        return 0
-    if model is None:
-        return 0
-    attr_id = int(model.attributeId)
-    return attr_id if attr_id in _ATTRIBUTE_ID_TO_ELEMENT else 0
-
-
-@lru_cache(maxsize=512)
-def _weapon_type_by_id(weapon_id: str) -> int:
-    """按武器 ID 调 XWUID get_weapon_model 获取 type（ID 对应武器类型固定不变，按 ID 缓存）"""
-    if not weapon_id or get_weapon_model is None:
-        return 0
-    try:
-        model = get_weapon_model(weapon_id)
-    except Exception as e:
-        logger.debug(f"[模拟抽卡] XWUID get_weapon_model({weapon_id}) 查询失败: {e}")
-        return 0
-    if model is None:
-        return 0
-    wtype = int(model.type)
-    return wtype if wtype in _WEAPON_TYPE_ICON_FILES else 0
-
-
 def _get_char_element(char_name: str, resource_id: str = "") -> int:
     """获取角色元素 attributeId (0=未找到, 1=冷凝...6=湮灭)"""
     if resource_id:
-        attr_id = _char_attr_by_id(resource_id)
-        if attr_id:
+        attr_id = char_attribute_id(resource_id)
+        if attr_id in _ATTRIBUTE_ID_TO_ELEMENT and attr_id:
             return attr_id
-    if char_name and char_name_to_char_id is not None:
-        try:
-            cid = char_name_to_char_id(char_name)
-        except Exception as e:
-            logger.debug(f"[模拟抽卡] char_name_to_char_id({char_name}) 失败: {e}")
-            return 0
-        if cid:
-            return _char_attr_by_id(str(cid))
+    cid = char_name_to_id(char_name) if char_name else ""
+    if cid:
+        attr_id = char_attribute_id(cid)
+        return attr_id if attr_id in _ATTRIBUTE_ID_TO_ELEMENT else 0
     return 0
 
 
 def _get_weapon_subtype(weapon_name: str, resource_id: str = "") -> int:
     """获取武器类型编号 (0=未找到, 1=长刃, 2=迅刀, 3=佩枪, 4=臂铠, 5=音感仪)"""
     if resource_id:
-        wtype = _weapon_type_by_id(resource_id)
-        if wtype:
+        wtype = weapon_type_id(resource_id)
+        if wtype in _WEAPON_TYPE_ICON_FILES and wtype:
             return wtype
-    if weapon_name:
-        wid: Optional[str] = None
-        try:
-            if weapon_name_to_weapon_id is not None:
-                wid = weapon_name_to_weapon_id(weapon_name)
-            if not wid and get_weapon_id is not None:
-                wid = get_weapon_id(weapon_name, loose=True)
-        except Exception as e:
-            logger.debug(f"[模拟抽卡] 武器名称转 ID({weapon_name}) 失败: {e}")
-            return 0
-        if wid:
-            return _weapon_type_by_id(str(wid))
+    wid = weapon_name_to_id(weapon_name) if weapon_name else ""
+    if wid:
+        wtype = weapon_type_id(wid)
+        return wtype if wtype in _WEAPON_TYPE_ICON_FILES else 0
     return 0
 
 
@@ -231,42 +168,21 @@ def _portrait_layer(fp_str: str) -> Image.Image:
 
 
 def _find_image_file(name: str, item_type: str, resource_id: str = "") -> Optional[Path]:
-    """按原优先级查找立绘文件路径：texture2d → XWUID 立绘/武器图/头像"""
+    """按原优先级查找立绘文件路径：内置 texture2d → XWUID 本地立绘/武器图/头像（只读回退）"""
+    if item_type not in ("character", "weapon"):
+        return None
     rid = resource_id
-
-    if item_type == "character":
-        if not rid and char_name_to_char_id:
-            rid = char_name_to_char_id(name) or ""
-        if rid:
-            fp = _find_asset_file(TEXTURE_DIR, rid)
-            if fp is not None:
-                return fp
-            if ROLE_PILE_PATH is not None:
-                fp = _find_asset_file(Path(str(ROLE_PILE_PATH)), f"role_pile_{rid}")
-                if fp is not None:
-                    return fp
-            if AVATAR_PATH is not None:
-                fp = _find_asset_file(Path(str(AVATAR_PATH)), f"role_head_{rid}")
-                if fp is not None:
-                    return fp
-
-    elif item_type == "weapon":
-        if not rid and weapon_name_to_weapon_id:
-            rid = weapon_name_to_weapon_id(name) or ""
-        if not rid and get_weapon_id is not None:
-            try:
-                rid = get_weapon_id(name, loose=True) or ""
-            except Exception:
-                rid = ""
-        if rid:
-            fp = _find_asset_file(TEXTURE_DIR, rid)
-            if fp is not None:
-                return fp
-            if WEAPON_PATH is not None:
-                fp = _find_asset_file(Path(str(WEAPON_PATH)), f"weapon_{rid}")
-                if fp is not None:
-                    return fp
-
+    if not rid and name:
+        rid = char_name_to_id(name) if item_type == "character" else weapon_name_to_id(name)
+    if not rid:
+        return None
+    fp = _find_asset_file(TEXTURE_DIR, rid)
+    if fp is not None:
+        return fp
+    for directory, stem in external_image_candidates(item_type, rid):
+        ext_fp = _find_asset_file(directory, stem)
+        if ext_fp is not None:
+            return ext_fp
     return None
 
 
@@ -292,20 +208,13 @@ def _draw_title_with_shadow(canvas: Image.Image, text: str, cx: int, top_y: int)
     canvas.alpha_composite(tile, (round(cx - tw / 2), top_y - pad))
 
 
-async def get_xwuid_current_uid(user_id: str, bot_id: str) -> str:
-    """静默读取 XWUID 当前绑定 UID，未绑定或查询不可用时返回空串"""
-    if not user_id or not bot_id:
-        return ""
-    try:
-        from XutheringWavesUID.XutheringWavesUID.utils.database.models import WavesBind
-
-        uid = await WavesBind.get_uid_by_game(user_id, bot_id)
-    except Exception as e:
-        logger.debug(f"[模拟抽卡] 未读取到 XWUID 当前 UID: {e}")
-        return ""
-    if not uid or not uid.isdigit():
-        return ""
-    return uid
+@dataclass(frozen=True)
+class _RenderItem:
+    star: int
+    name: str
+    is_up: bool
+    image_file: Optional[Path]
+    icon: Optional[Image.Image]
 
 
 @to_thread
@@ -318,33 +227,31 @@ def _render_gacha_result_pil(
     pity_after: Optional[int] = None,
 ) -> Image.Image:
     """同步绘制抽卡结果图（在 Core 线程池执行），1920x1080 原生分辨率"""
-    five_pities = [
-        int(r.get("pity_count", 0)) for r in results if int(r.get("star", 0)) == 5 and int(r.get("pity_count", 0)) > 0
-    ]
+    five_pities = [p for r in results if r["star"] == 5 and (p := r.get("pity_count", 0)) > 0]
 
-    items = []
+    items: List[_RenderItem] = []
     for r in results:
-        star = int(r.get("star", 3))
-        name = str(r.get("name", ""))
-        item_type = str(r.get("type", "character"))
-        rid_str = str(r.get("resource_id", "") or "")
-        icon_id = _get_weapon_subtype(name, rid_str) if item_type == "weapon" else _get_char_element(name, rid_str)
+        item_type = r["type"]
+        rid_str = r["resource_id"]
+        icon_id = (
+            _get_weapon_subtype(r["name"], rid_str) if item_type == "weapon" else _get_char_element(r["name"], rid_str)
+        )
         icon_layer = (
             _result_icon_layer("weapon" if item_type == "weapon" else "character", icon_id) if icon_id else None
         )
         items.append(
-            {
-                "star": star,
-                "name": name,
-                "is_up": bool(r.get("is_up", False)),
-                "image_file": _find_image_file(name, item_type, str(r.get("resource_id", "") or "")),
-                "icon": icon_layer,
-            }
+            _RenderItem(
+                star=r["star"],
+                name=r["name"],
+                is_up=r["is_up"],
+                image_file=_find_image_file(r["name"], item_type, rid_str),
+                icon=icon_layer,
+            )
         )
 
     # 排序: 当期UP五星 > 非UP五星 > 当期UP四星 > 非UP四星 > 三星
-    def _sort_key(item: dict) -> int:
-        s, up = item["star"], item["is_up"]
+    def _sort_key(item: _RenderItem) -> int:
+        s, up = item.star, item.is_up
         if s == 5 and up:
             return 0
         if s == 5 and not up:
@@ -373,11 +280,11 @@ def _render_gacha_result_pil(
         col, row = idx % cols, idx // cols
         fx = grid_x + col * 280
         fy = grid_y + row * 395
-        star = item["star"] if item["star"] in (3, 4, 5) else 3
+        star = item.star if item.star in (3, 4, 5) else 3
 
         canvas.alpha_composite(bg_layers[star], (round(fx - 26.5), round(fy - 38)))
 
-        fp = item["image_file"]
+        fp = item.image_file
         if fp is not None:
             portrait = _portrait_layer(str(fp))
             px = fx + (265 - portrait.width) / 2
@@ -388,7 +295,7 @@ def _render_gacha_result_pil(
             pf = core_font(20, 600)
             ImageDraw.Draw(canvas).text(
                 (fx + 132.5, fy + 180),
-                item["name"],
+                item.name,
                 font=pf,
                 fill=(235, 225, 205),
                 stroke_width=1,
@@ -399,7 +306,7 @@ def _render_gacha_result_pil(
         canvas.alpha_composite(bandiao, (round(fx), round(fy + 19)))
         canvas.alpha_composite(show_layers[star], (round(fx), round(fy + 19)))
 
-        icon = item["icon"]
+        icon = item.icon
         if icon is not None:
             canvas.alpha_composite(icon, (round(fx + 26.5), round(fy + 311.4)))
 
@@ -578,6 +485,7 @@ def _build_pool_select_cards(
 _COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 _COVER_MAX_BYTES = 10 * 1024 * 1024
 _COVER_CACHE_MAX_FILES = 100
+_COVER_ALLOWED_DOMAINS = ("kurobbs.com", "kurogame.com")
 
 
 def _is_allowed_cover_url(url: str) -> bool:
@@ -587,7 +495,9 @@ def _is_allowed_cover_url(url: str) -> bool:
     except ValueError:
         return False
     host = (parts.hostname or "").lower()
-    return parts.scheme == "https" and (host == "kurobbs.com" or host.endswith(".kurobbs.com"))
+    if parts.scheme != "https" or not host:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in _COVER_ALLOWED_DOMAINS)
 
 
 def _safe_mtime(p: Path) -> float:

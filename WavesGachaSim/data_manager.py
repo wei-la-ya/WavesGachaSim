@@ -3,6 +3,7 @@
 import random
 import asyncio
 from typing import Optional
+from datetime import date, timedelta
 
 from sqlalchemy.exc import IntegrityError
 
@@ -55,6 +56,11 @@ class DataManager:
 
     async def add_daily_count(self, user_id: str, pool_type: str, count: int) -> None:
         await GachaSimDaily.add_daily_count(user_id, pool_type, count)
+
+    async def cleanup_old_daily_counts(self, retention_days: int = 7) -> int:
+        """清理保留天数之前的每日计数行，返回删除行数"""
+        cutoff = (date.today() - timedelta(days=retention_days)).strftime("%Y-%m-%d")
+        return await GachaSimDaily.delete_before(cutoff)
 
     async def get_selected_pool(self, user_id: str, pool_type: str) -> Optional[str]:
         return await GachaSimPool.get_selected(user_id, pool_type)
