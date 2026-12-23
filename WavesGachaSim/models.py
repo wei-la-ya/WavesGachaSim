@@ -1,24 +1,61 @@
-"""鸣潮抽卡模拟器 - SQLite 数据库模型"""
-
-import time
+"""鸣潮抽卡模拟器 - 数据库模型"""
+import uuid
+from typing import Optional
 from datetime import date
-from typing import Any, Dict, List, Optional
 
-from sqlmodel import Field, select
-from sqlalchemy import delete, update
-from sqlalchemy.sql import and_
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql.expression import func
+from sqlmodel import Field, col, select
+from sqlalchemy import and_, delete, update, inspect as sa_inspect
+from sqlalchemy.engine import Connection, CursorResult
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from gsuid_core.utils.database.base_models import BaseIDModel, with_session
+from gsuid_core.logger import logger
+from gsuid_core.server import on_core_start_before
 from gsuid_core.webconsole.mount_app import PageSchema, GsAdminModel, site
+from gsuid_core.utils.database.base_models import BaseIDModel, with_session, with_read_session
 
 
-# ==================== GachaSimPity (保底数据表) ====================
+@on_core_start_before(priority=-96)
+async def _migrate_legacy_tablenames() -> None:
+    """在 create_all(-90) 前把旧驼峰表改为小写自动表名（幂等，不删任何数据）"""
+    from gsuid_core.utils.database import base_models as db_base
+
+    engine = db_base.engine
+    if not isinstance(engine, AsyncEngine):
+        return
+
+    # 只迁移仍在使用的 4 张表；已下线的 GachaSimRecord 历史表保留原样
+    pairs = [
+        (GachaSimPity.__name__, GachaSimPity.__name__.lower()),
+        (GachaSimPool.__name__, GachaSimPool.__name__.lower()),
+        (GachaSimDaily.__name__, GachaSimDaily.__name__.lower()),
+        (GachaSimSignature.__name__, GachaSimSignature.__name__.lower()),
+    ]
+
+    def _rename_sync(conn: Connection) -> None:
+        tables = set(sa_inspect(conn).get_table_names())
+        preparer = conn.dialect.identifier_preparer
+        for old_name, new_name in pairs:
+            if old_name == new_name or new_name in tables or old_name not in tables:
+                continue
+            # SQLite/MySQL 表名不区分大小写，直接大小写改名会报同名已存在；经唯一临时名两步改
+            tmp_name = f"_wgs_tmp_{new_name}_{uuid.uuid4().hex[:8]}"
+            conn.exec_driver_sql(
+                f"ALTER TABLE {preparer.quote(old_name)} RENAME TO {preparer.quote(tmp_name)}"
+            )
+            conn.exec_driver_sql(
+                f"ALTER TABLE {preparer.quote(tmp_name)} RENAME TO {preparer.quote(new_name)}"
+            )
+            tables.discard(old_name)
+            tables.add(new_name)
+            logger.info(f"[模拟抽卡] 表名迁移完成: {old_name} -> {new_name}")
+
+    async with engine.begin() as conn:
+        await conn.run_sync(_rename_sync)
+
+
 class GachaSimPity(BaseIDModel, table=True):
     """保底数据表"""
 
-    __tablename__ = "GachaSimPity"
     __table_args__ = {"extend_existing": True}
 
     user_id: str = Field(title="用户ID")
@@ -31,7 +68,7 @@ class GachaSimPity(BaseIDModel, table=True):
     total_count: int = Field(default=0, title="总抽数")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_pity(
         cls,
         session: AsyncSession,
@@ -39,11 +76,13 @@ class GachaSimPity(BaseIDModel, table=True):
         pool_type: str,
     ) -> Optional["GachaSimPity"]:
         """获取保底数据，不存在则返回 None"""
-        result = await session.execute(
-            select(cls).where(
-                and_(cls.user_id == user_id, cls.pool_type == pool_type)
+        stmt = select(cls).where(
+            and_(
+                col(cls.user_id) == user_id,
+                col(cls.pool_type) == pool_type,
             )
         )
+        result = await session.execute(stmt)
         return result.scalars().first()
 
     @classmethod
@@ -62,7 +101,7 @@ class GachaSimPity(BaseIDModel, table=True):
         """保存保底数据"""
         stmt = (
             update(cls)
-            .where(and_(cls.user_id == user_id, cls.pool_type == pool_type))
+            .where(and_(col(cls.user_id) == user_id, col(cls.pool_type) == pool_type))
             .values(
                 current_count=current_count,
                 pity4=pity4,
@@ -72,8 +111,9 @@ class GachaSimPity(BaseIDModel, table=True):
             )
         )
         result = await session.execute(stmt)
+        updated = result.rowcount if isinstance(result, CursorResult) else 0
 
-        if result.rowcount == 0:
+        if updated == 0:
             session.add(cls(
                 user_id=user_id,
                 pool_type=pool_type,
@@ -94,122 +134,14 @@ class GachaSimPity(BaseIDModel, table=True):
     ) -> None:
         """重置保底"""
         stmt = delete(cls).where(
-            and_(cls.user_id == user_id, cls.pool_type == pool_type)
+            and_(col(cls.user_id) == user_id, col(cls.pool_type) == pool_type)
         )
         await session.execute(stmt)
 
 
-# ==================== GachaSimRecord (出货记录表) ====================
-class GachaSimRecord(BaseIDModel, table=True):
-    """5星出货记录表"""
-
-    __tablename__ = "GachaSimRecord"
-    __table_args__ = {"extend_existing": True}
-
-    user_id: str = Field(title="用户ID")
-    bot_id: str = Field(default="", title="平台")
-    pool_type: str = Field(title="卡池类型")
-    name: str = Field(title="名称")
-    star: int = Field(default=5, title="星级")
-    item_type: str = Field(default="character", title="类型")
-    is_up: bool = Field(default=False, title="是否UP")
-    pity_count: int = Field(default=0, title="抽数")
-    created_at: int = Field(default=0, title="时间戳")
-
-    @classmethod
-    @with_session
-    async def add_record(
-        cls,
-        session: AsyncSession,
-        user_id: str,
-        bot_id: str,
-        pool_type: str,
-        name: str,
-        star: int,
-        item_type: str,
-        is_up: bool,
-        pity_count: int,
-    ) -> None:
-        """新增记录"""
-        session.add(cls(
-            user_id=user_id,
-            bot_id=bot_id,
-            pool_type=pool_type,
-            name=name,
-            star=star,
-            item_type=item_type,
-            is_up=is_up,
-            pity_count=pity_count,
-            created_at=int(time.time()),
-        ))
-
-    @classmethod
-    @with_session
-    async def get_history(
-        cls,
-        session: AsyncSession,
-        user_id: str,
-        limit: int = 50,
-    ) -> List["GachaSimRecord"]:
-        """获取最近记录"""
-        stmt = (
-            select(cls)
-            .where(cls.user_id == user_id)
-            .order_by(cls.created_at.desc())
-            .limit(limit)
-        )
-        result = await session.execute(stmt)
-        return list(result.scalars().all())
-
-    @classmethod
-    @with_session
-    async def get_stats(
-        cls,
-        session: AsyncSession,
-        user_id: str,
-    ) -> Dict[str, Any]:
-        """获取统计信息"""
-        stmt = (
-            select(func.count(cls.id))
-            .where(and_(cls.user_id == user_id, cls.star == 5))
-        )
-        result = await session.execute(stmt)
-        total_5star = result.scalar() or 0
-
-        stmt = (
-            select(func.count(cls.id))
-            .where(and_(cls.user_id == user_id, cls.star == 4))
-        )
-        result = await session.execute(stmt)
-        total_4star = result.scalar() or 0
-
-        stmt = (
-            select(func.count(cls.id))
-            .where(cls.user_id == user_id, cls.is_up == True)  # noqa: E712
-        )
-        result = await session.execute(stmt)
-        total_up = result.scalar() or 0
-
-        stmt = (
-            select(func.avg(cls.pity_count))
-            .where(and_(cls.user_id == user_id, cls.star == 5))
-        )
-        result = await session.execute(stmt)
-        avg_pity = result.scalar() or 0
-
-        return {
-            "total_5star": total_5star,
-            "total_4star": total_4star,
-            "total_up": total_up,
-            "avg_pity": round(avg_pity, 1) if avg_pity else 0,
-        }
-
-
-# ==================== GachaSimPool (卡池选择表) ====================
 class GachaSimPool(BaseIDModel, table=True):
     """卡池选择表"""
 
-    __tablename__ = "GachaSimPool"
     __table_args__ = {"extend_existing": True}
 
     user_id: str = Field(title="用户ID")
@@ -218,7 +150,7 @@ class GachaSimPool(BaseIDModel, table=True):
     selected_pool_id: str = Field(default="", title="选中的卡池ID")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_selected(
         cls,
         session: AsyncSession,
@@ -227,7 +159,7 @@ class GachaSimPool(BaseIDModel, table=True):
     ) -> Optional[str]:
         """获取用户选择的卡池ID"""
         stmt = select(cls).where(
-            and_(cls.user_id == user_id, cls.pool_type == pool_type)
+            and_(col(cls.user_id) == user_id, col(cls.pool_type) == pool_type)
         )
         result = await session.execute(stmt)
         record = result.scalars().first()
@@ -245,12 +177,13 @@ class GachaSimPool(BaseIDModel, table=True):
         """设置用户选择的卡池"""
         stmt = (
             update(cls)
-            .where(and_(cls.user_id == user_id, cls.pool_type == pool_type))
+            .where(and_(col(cls.user_id) == user_id, col(cls.pool_type) == pool_type))
             .values(selected_pool_id=pool_id)
         )
         result = await session.execute(stmt)
+        updated = result.rowcount if isinstance(result, CursorResult) else 0
 
-        if result.rowcount == 0:
+        if updated == 0:
             session.add(cls(
                 user_id=user_id,
                 pool_type=pool_type,
@@ -258,11 +191,9 @@ class GachaSimPool(BaseIDModel, table=True):
             ))
 
 
-# ==================== GachaSimDaily (每日计数表) ====================
 class GachaSimDaily(BaseIDModel, table=True):
     """每日计数表"""
 
-    __tablename__ = "GachaSimDaily"
     __table_args__ = {"extend_existing": True}
 
     user_id: str = Field(title="用户ID")
@@ -276,7 +207,7 @@ class GachaSimDaily(BaseIDModel, table=True):
         return date.today().strftime("%Y-%m-%d")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_count(
         cls,
         session: AsyncSession,
@@ -284,12 +215,11 @@ class GachaSimDaily(BaseIDModel, table=True):
         pool_type: str,
     ) -> int:
         """获取今日已抽次数"""
-        today = cls._today()
         stmt = select(cls).where(
             and_(
-                cls.user_id == user_id,
-                cls.pool_type == pool_type,
-                cls.date == today,
+                col(cls.user_id) == user_id,
+                col(cls.pool_type) == pool_type,
+                col(cls.date) == cls._today(),
             )
         )
         result = await session.execute(stmt)
@@ -306,35 +236,32 @@ class GachaSimDaily(BaseIDModel, table=True):
         count: int,
     ) -> None:
         """增加每日次数"""
-        today = cls._today()
-
         stmt = (
             update(cls)
             .where(
                 and_(
-                    cls.user_id == user_id,
-                    cls.pool_type == pool_type,
-                    cls.date == today,
+                    col(cls.user_id) == user_id,
+                    col(cls.pool_type) == pool_type,
+                    col(cls.date) == cls._today(),
                 )
             )
-            .values(count=cls.count + count)
+            .values(count=col(cls.count) + count)
         )
         result = await session.execute(stmt)
+        updated = result.rowcount if isinstance(result, CursorResult) else 0
 
-        if result.rowcount == 0:
+        if updated == 0:
             session.add(cls(
                 user_id=user_id,
                 pool_type=pool_type,
-                date=today,
+                date=cls._today(),
                 count=count,
             ))
 
 
-# ==================== GachaSimSignature (特征码表) ====================
 class GachaSimSignature(BaseIDModel, table=True):
     """用户特征码表"""
 
-    __tablename__ = "GachaSimSignature"
     __table_args__ = {"extend_existing": True}
 
     user_id: str = Field(title="用户ID")
@@ -342,14 +269,14 @@ class GachaSimSignature(BaseIDModel, table=True):
     signature_code: str = Field(title="9位数字特征码")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_signature(
         cls,
         session: AsyncSession,
         user_id: str,
     ) -> Optional[str]:
         """获取用户特征码"""
-        stmt = select(cls).where(cls.user_id == user_id)
+        stmt = select(cls).where(col(cls.user_id) == user_id)
         result = await session.execute(stmt)
         record = result.scalars().first()
         return record.signature_code if record else None
@@ -363,82 +290,56 @@ class GachaSimSignature(BaseIDModel, table=True):
         code: str,
     ) -> None:
         """设置/更新用户特征码"""
-        stmt = select(cls).where(cls.user_id == user_id)
+        stmt = select(cls).where(col(cls.user_id) == user_id)
         result = await session.execute(stmt)
         record = result.scalars().first()
 
         if record:
-            stmt = (
+            upd = (
                 update(cls)
-                .where(cls.user_id == user_id)
+                .where(col(cls.user_id) == user_id)
                 .values(signature_code=code)
             )
-            await session.execute(stmt)
+            await session.execute(upd)
         else:
-            session.add(cls(
-                user_id=user_id,
-                signature_code=code,
-            ))
+            session.add(cls(user_id=user_id, signature_code=code))
 
     @classmethod
-    @with_session
+    @with_read_session
     async def check_code_exists(
         cls,
         session: AsyncSession,
         code: str,
     ) -> bool:
         """检查特征码是否已被使用"""
-        stmt = select(cls).where(cls.signature_code == code)
+        stmt = select(cls).where(col(cls.signature_code) == code)
         result = await session.execute(stmt)
         return result.scalars().first() is not None
 
 
-# ==================== Web 管理后台注册 ====================
 @site.register_admin
 class GachaSimPityAdmin(GsAdminModel):
     pk_name = "id"
-    page_schema = PageSchema(
-        label="模拟抽卡-保底数据",
-        icon="fa fa-diamond",
-    )
+    page_schema = PageSchema(label="模拟抽卡-保底数据", icon="fa fa-diamond")
     model = GachaSimPity
-
-
-@site.register_admin
-class GachaSimRecordAdmin(GsAdminModel):
-    pk_name = "id"
-    page_schema = PageSchema(
-        label="模拟抽卡-出货记录",
-        icon="fa fa-history",
-    )
-    model = GachaSimRecord
 
 
 @site.register_admin
 class GachaSimPoolAdmin(GsAdminModel):
     pk_name = "id"
-    page_schema = PageSchema(
-        label="模拟抽卡-卡池选择",
-        icon="fa fa-exchange",
-    )
+    page_schema = PageSchema(label="模拟抽卡-卡池选择", icon="fa fa-exchange")
     model = GachaSimPool
 
 
 @site.register_admin
 class GachaSimDailyAdmin(GsAdminModel):
     pk_name = "id"
-    page_schema = PageSchema(
-        label="模拟抽卡-每日统计",
-        icon="fa fa-calendar",
-    )
+    page_schema = PageSchema(label="模拟抽卡-每日统计", icon="fa fa-calendar")
     model = GachaSimDaily
 
 
 @site.register_admin
 class GachaSimSignatureAdmin(GsAdminModel):
     pk_name = "id"
-    page_schema = PageSchema(
-        label="模拟抽卡-特征码",
-        icon="fa fa-qrcode",
-    )
+    page_schema = PageSchema(label="模拟抽卡-特征码", icon="fa fa-qrcode")
     model = GachaSimSignature

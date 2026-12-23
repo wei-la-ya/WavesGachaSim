@@ -1,12 +1,14 @@
 """鸣潮抽卡模拟器 - 核心抽卡逻辑"""
 import random
-from typing import Any, Dict, List, Optional
-
-from gsuid_core.logger import logger
+from typing import Any, Dict, List, TypedDict
 
 
-# 每日每池类型抽卡限制
-DAILY_LIMIT = 300
+class PityData(TypedDict):
+    current_count: int
+    pity4: int
+    guaranteed5: bool
+    guaranteed4: bool
+    total_count: int
 
 
 class GachaService:
@@ -38,8 +40,10 @@ class GachaService:
             # 76-78: 在75抽的基础上继续 + 每抽10%
             rate_at_75 = 0.008 + 5 * 0.04 + 5 * 0.08  # = 0.608
             return rate_at_75 + (draw_num - 75) * 0.10
+        elif draw_num == 79:
+            return 0.95
         else:
-            # 79抽及以上: 100%
+            # 80抽硬保底
             return 1.0
 
     @staticmethod
@@ -154,7 +158,7 @@ class GachaService:
     def perform_draw(
         self,
         pool: Dict[str, Any],
-        pity_data: Dict[str, Any],
+        pity_data: PityData,
         weapons_3star: List[str],
         count: int = 1,
     ) -> List[Dict[str, Any]]:
@@ -199,8 +203,6 @@ class GachaService:
                 pity4 = 0
                 guaranteed4 = False
 
-                # 记录5星
-                pity_data["last_five_star"] = result["name"]
                 continue
 
             # 判断4星 (10保底)

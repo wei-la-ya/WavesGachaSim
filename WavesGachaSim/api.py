@@ -2,7 +2,9 @@
 from typing import Any, Dict, List, Optional
 
 import httpx
+
 from gsuid_core.logger import logger
+from gsuid_core.server import on_core_shutdown
 
 # =============================================
 # API 配置
@@ -27,8 +29,9 @@ def _get_client() -> httpx.AsyncClient:
     return _http_client
 
 
+@on_core_shutdown
 async def close_client() -> None:
-    """关闭全局 HTTP 客户端（插件卸载时调用）"""
+    """关闭全局 HTTP 客户端（Core 停机或插件热重载卸载时由生命周期钩子调用）"""
     global _http_client
     if _http_client is not None:
         await _http_client.aclose()

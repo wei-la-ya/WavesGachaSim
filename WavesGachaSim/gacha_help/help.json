@@ -54,16 +54,16 @@
     "data": [
       {
         "name": "切换卡池",
-        "desc": "切换限定池（编号或名称）",
+        "desc": "切换限定角色池（编号或名称），不带参数查看列表",
         "eg": "切换卡池 1",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
-        "name": "模拟抽卡记录",
-        "desc": "查看模拟抽卡记录图片（xwuid风格）",
-        "eg": "模拟抽卡记录",
+        "name": "切换武器卡池",
+        "desc": "切换限定武器池（编号或名称），不带参数查看列表",
+        "eg": "切换武器卡池 1",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
@@ -75,20 +75,21 @@
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
-      }
-    ]
-  },
-  "bot主人功能": {
-    "desc": "Bot主人功能",
-    "data": [
+      },
       {
         "name": "模拟抽卡帮助",
         "desc": "查看帮助信息",
         "eg": "模拟抽卡帮助",
         "need_ck": false,
         "need_sk": false,
-        "need_admin": true
-      },
+        "need_admin": false
+      }
+    ]
+  },
+  "bot主人功能": {
+    "desc": "Bot主人功能",
+    "pm": 0,
+    "data": [
       {
         "name": "更新卡池",
         "desc": "强制从API刷新卡池数据",

@@ -1,11 +1,9 @@
 """鸣潮抽卡模拟器 - 卡池管理"""
-import asyncio
-import hashlib
-import httpx
 import json
-from datetime import date, datetime
+import asyncio
+from typing import Any, Dict, List, Union, Optional
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from datetime import date, datetime
 
 from gsuid_core.logger import logger
 from gsuid_core.data_store import get_res_path
@@ -13,16 +11,14 @@ from gsuid_core.data_store import get_res_path
 from .api import fetch_pool_list
 
 try:
-    from XutheringWavesUID.XutheringWavesUID.wutheringwaves_up.model import WavesPool
     from XutheringWavesUID.XutheringWavesUID.utils.name_convert import (
-        easy_id_to_name,
         char_name_to_char_id,
         weapon_name_to_weapon_id,
     )
+    from XutheringWavesUID.XutheringWavesUID.wutheringwaves_up.model import WavesPool
 except ImportError as e:
     logger.warning(f"[模拟抽卡] 导入依赖失败: {e}")
     WavesPool = None
-    easy_id_to_name = None
     char_name_to_char_id = None
     weapon_name_to_weapon_id = None
 
@@ -38,46 +34,6 @@ POOL_PIC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 # 常驻5星角色 (用于限定角色池歪的情况)
 STANDARD_5STAR_CHARACTERS = ["鉴心", "卡卡罗", "维里奈", "凌阳", "安可"]
-
-
-async def get_pool_pic_as_base64(pic_url: str) -> str:
-    """
-    获取封面图片的 base64 data URL。
-    优先用本地缓存（已下载则直接用），本地没有则下载后缓存并转 base64。
-    获取失败时返回原始 URL 字符串（远程渲染时可尝试直接访问）。
-    """
-    if not pic_url:
-        return pic_url
-
-    # 用 URL 的 MD5 做文件名，避免特殊字符问题
-    url_hash = hashlib.md5(pic_url.encode()).hexdigest()
-    ext = Path(pic_url).suffix or ".jpg"
-    cache_path = POOL_PIC_CACHE_DIR / f"{url_hash}{ext}"
-
-    # 已有本地缓存
-    if cache_path.exists():
-        try:
-            from gsuid_core.utils.image.image_tools import image_to_base64
-            return image_to_base64(cache_path)
-        except Exception:
-            pass
-
-    # 下载并缓存
-    try:
-        client = httpx.AsyncClient(timeout=15)
-        resp = await client.get(pic_url)
-        await client.aclose()
-        if resp.status_code == 200:
-            with open(cache_path, "wb") as f:
-                f.write(resp.content)
-            logger.info(f"[模拟抽卡] 缓存封面图片: {cache_path.name}")
-            from gsuid_core.utils.image.image_tools import image_to_base64
-            return image_to_base64(cache_path)
-    except Exception as e:
-        logger.warning(f"[模拟抽卡] 下载封面失败 {pic_url}: {e}")
-
-    # 下载失败时返回原始 URL（远程渲染可尝试直接访问）
-    return pic_url
 
 
 class PoolManager:
@@ -106,10 +62,12 @@ class PoolManager:
             try:
                 with open(POOL_CACHE_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                self._cached_limited_pools = data.get("pools", [])
+                raw_pools = data.get("pools", [])
+                pools = raw_pools if isinstance(raw_pools, list) else []
+                self._cached_limited_pools = pools
                 self._cache_date = data.get("date", "")
                 logger.info(
-                    f"[模拟抽卡] 从本地缓存加载 {len(self._cached_limited_pools)} 个卡池 "
+                    f"[模拟抽卡] 从本地缓存加载 {len(pools)} 个卡池 "
                     f"(缓存日期: {self._cache_date})"
                 )
             except Exception as e:
@@ -141,7 +99,7 @@ class PoolManager:
                     self._standard_pools = json.load(f)
             else:
                 self._standard_pools = {}
-        return self._standard_pools
+        return self._standard_pools or {}
 
     def _load_3star_weapons(self) -> List[str]:
         if self._weapons_3star is None:
@@ -151,7 +109,7 @@ class PoolManager:
                     self._weapons_3star = json.load(f)
             else:
                 self._weapons_3star = []
-        return self._weapons_3star
+        return self._weapons_3star or []
 
     def get_3star_weapons(self) -> List[str]:
         return self._load_3star_weapons()
@@ -164,19 +122,18 @@ class PoolManager:
         结果缓存一天，每天只获取一次。
         使用锁防止多个请求同时发起 API 调用。
         """
-        from datetime import date
         today = date.today().strftime("%Y-%m-%d")
-        
+
         # 非强制刷新时，先检查缓存
         if not force and self._cached_limited_pools is not None and self._cache_date == today:
             return self._cached_limited_pools
-        
+
         # 使用锁防止并发请求
         async with self._get_fetch_lock():
             # 双重检查：获取锁后再次检查缓存（可能其他协程已更新）
             if not force and self._cached_limited_pools is not None and self._cache_date == today:
                 return self._cached_limited_pools
-            
+
             api_pools = await fetch_pool_list()
             if api_pools is None:
                 return self._cached_limited_pools or []

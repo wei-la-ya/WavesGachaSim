@@ -1,31 +1,38 @@
-"""init"""
+"""鸣潮抽卡模拟器 - 命令注册"""
+import sys
+import json
+import asyncio
+import weakref
+import importlib.util
+from types import ModuleType
+from typing import Any, Dict, Callable, Optional
+from pathlib import Path
+
 from gsuid_core.sv import Plugins
+from gsuid_core.server import on_core_start, on_core_shutdown
 
 Plugins(name="WavesGachaSim", force_prefix=["ww"], allow_empty_prefix=False)
 
-"""鸣潮抽卡模拟器 - 命令注册"""
+from gsuid_core.sv import SV, get_plugin_available_prefix  # noqa: E402
+from gsuid_core.bot import Bot  # noqa: E402
+from gsuid_core.logger import logger  # noqa: E402
+from gsuid_core.models import Event  # noqa: E402
+from gsuid_core.segment import MessageSegment  # noqa: E402
+from gsuid_core.message_models import Button  # noqa: E402
+from gsuid_core.utils.plugins_config.models import GsStrConfig  # noqa: E402
 
-import asyncio
-
-from gsuid_core.sv import SV, get_plugin_available_prefix
-from gsuid_core.bot import Bot
-from gsuid_core.models import Event
-from gsuid_core.message_models import Button
-from gsuid_core.logger import logger
-from gsuid_core.segment import MessageSegment
-
-from .gacha_service import gacha_service
-from .gacha_sim_config import GachaSimConfig
-from .pool_manager import pool_manager
-from .data_manager import data_manager
-from .draw_gacha_result import (
-    render_gacha_result,
+from .data_manager import data_manager  # noqa: E402
+from .pool_manager import pool_manager  # noqa: E402
+from .gacha_service import gacha_service  # noqa: E402
+from .gacha_sim_config import GachaSimConfig  # noqa: E402
+from .draw_gacha_result import (  # noqa: E402
     format_text_result,
     render_pool_select,
-    render_gacha_log_image,
+    render_gacha_result,
     get_xwuid_current_uid,
 )
-from .gacha_help.get_help import get_help
+from .gacha_help.get_help import get_help  # noqa: E402
+
 
 class GachaSimButton(Button):
     prefix = get_plugin_available_prefix("WavesGachaSim")
@@ -55,17 +62,17 @@ async def send_gacha_help(bot: Bot, ev: Event):
     """发送图片版帮助"""
     await bot.send_option(await get_help(ev.user_pm), [], at_sender=bool(ev.group_id))
 
-# 每用户锁，防止同一用户并发抽卡导致保底数据竞态
-# BoundedSemaphore(1) 同一时刻只允许一个协程持有锁，
-# release 次数超过 acquire 时会抛 ValueError，比 Lock 更安全
-_user_locks: dict[str, asyncio.BoundedSemaphore] = {}
+# 弱值字典：无等待中的锁在上下文退出后可被回收，避免按用户数只增不减
+_user_locks: weakref.WeakValueDictionary[str, asyncio.BoundedSemaphore] = weakref.WeakValueDictionary()
 
 
 def _get_user_lock(uid: str) -> asyncio.BoundedSemaphore:
-    """获取用户的信号量，如果不存在则创建"""
-    if uid not in _user_locks:
-        _user_locks[uid] = asyncio.BoundedSemaphore(1)
-    return _user_locks[uid]
+    """获取用户的信号量；返回前由局部强引用持有，避免 WeakValueDictionary 对象即插即回收"""
+    sem = _user_locks.get(uid)
+    if sem is None:
+        sem = asyncio.BoundedSemaphore(1)
+        _user_locks[uid] = sem
+    return sem
 
 
 class _UserLockContext:
@@ -202,14 +209,11 @@ async def _get_available_pools(pool_type: str) -> list:
     return matched_pools if matched_pools else current_pools
 
 
-async def _update_pool_options():
-    """
-    动态更新手动卡池配置的 options 列表。
-    从所有卡池中提取所有限定五星角色名，填入配置选项供 web 管理后台下拉选择。
-    """
+async def _update_pool_options() -> None:
+    """更新手动卡池下拉选项（只写 options 元数据，不改用户已配置的 data 值）"""
     try:
         all_pools = await pool_manager.fetch_current_pools()
-        up_names = [""]  # 空选项 = 不启用
+        up_names = [""]
         for pool in all_pools:
             if pool.get("type") != "limited_char":
                 continue
@@ -218,28 +222,21 @@ async def _update_pool_options():
                 if name and name not in up_names:
                     up_names.append(name)
 
-        # 更新配置项的 options（运行时 + 持久化到 json）
         for key in ("GachaSimManualPool1", "GachaSimManualPool2", "GachaSimManualPool3"):
-            cfg = GachaSimConfig.get_config(key)
-            if hasattr(cfg, "options"):
-                cfg.options = up_names
-                GachaSimConfig.config_list[key].options = up_names
+            targets = (GachaSimConfig.get_config(key), GachaSimConfig.config_list.get(key))
+            for cfg in targets:
+                if isinstance(cfg, GsStrConfig):
+                    cfg.options = up_names
 
-        # 写回 json（下次 update_config 时不会被 Python 默认值覆盖）
         GachaSimConfig.write_config()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"[模拟抽卡] 更新手动卡池下拉选项失败: {e}")
 
 
-# 启动时更新卡池选项列表（供web管理后台下拉选择）
-try:
-    loop = asyncio.get_event_loop()
-    if loop.is_running():
-        loop.call_later(3.0, lambda: asyncio.create_task(_update_pool_options()))
-    else:
-        asyncio.run(_update_pool_options())
-except Exception:
-    pass
+@on_core_start
+async def _on_start_update_pool_options() -> None:
+    """Core 启动或插件热重载时由生命周期钩子调用"""
+    await _update_pool_options()
 
 
 async def _do_draw(
@@ -253,12 +250,11 @@ async def _do_draw(
     uid = ev.user_id
     at_sender = bool(ev.group_id)
 
-    # 在加锁前先检查每日限制，避免不必要的锁竞争
-    if not await _check_daily_limit(bot, ev, pool_type, count):
-        return
-
-    # 同一用户加锁，防止并发竞态
+    # 同一用户加锁，限额检查放锁内避免连发并发绕过每日上限
     async with _UserLockContext(uid):
+        if not await _check_daily_limit(bot, ev, pool_type, count):
+            return
+
         # 获取卡池
         await pool_manager.fetch_current_pools()
 
@@ -368,18 +364,12 @@ async def _do_draw(
         # 更新每日计数
         await data_manager.add_daily_count(uid, pool_type, count)
 
-        # 记录5星历史
-        for item in results:
-            if item.get("star") == 5:
-                item["pool_type"] = pool_type
-                await data_manager.add_five_star_record(uid, ev.bot_id, item)
-
         # 获取用户特征码（首次抽卡自动生成）
         signature_code = await data_manager.get_signature(uid)
         if not signature_code:
             signature_code = await data_manager.generate_signature(uid)
 
-        # 渲染图片结果（不显示保底信息，右下角优先显示 XWUID 当前 UID）
+        # 渲染图片结果（不显示保底信息，右下角优先显示 XWUID 当前特征码）
         display_uid = await get_xwuid_current_uid(uid, ev.bot_id)
         img = await render_gacha_result(
             results,
@@ -687,15 +677,15 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str):
     """执行百连抽卡"""
     uid = ev.user_id
 
-    BAILIAN_COUNT = 10  # 百连 = 10次十连
-    SINGLE_COUNT = 10   # 每次十连
+    BAILIAN_TEN_TIMES = 10
+    SINGLE_COUNT = 10
+    BAILIAN_DRAWS = BAILIAN_TEN_TIMES * SINGLE_COUNT
 
-    # 在加锁前检查每日限制（百连需 100 次）
-    if not await _check_daily_limit(bot, ev, pool_type, BAILIAN_COUNT):
-        return
-
-    # 同一用户加锁
+    # 同一用户加锁，限额检查放锁内
     async with _UserLockContext(uid):
+        if not await _check_daily_limit(bot, ev, pool_type, BAILIAN_DRAWS):
+            return
+
         # 获取卡池
         await pool_manager.fetch_current_pools()
         selected_pool_id = await data_manager.get_selected_pool(uid, pool_type)
@@ -755,11 +745,11 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str):
         pity_data = await data_manager.get_pity_data(uid, pool_type)
 
         at_sender = bool(ev.group_id)
-        await bot.send(f"🎰 开始{pool_type_name}百连抽卡（共{BAILIAN_COUNT}次十连），请稍候...", at_sender)
+        await bot.send(f"🎰 开始{pool_type_name}百连抽卡（共{BAILIAN_TEN_TIMES}次十连），请稍候...", at_sender)
 
         # 执行10次十连抽卡（每次独立调用，保持语义）
         all_results = []
-        for i in range(BAILIAN_COUNT):
+        for i in range(BAILIAN_TEN_TIMES):
             try:
                 results = gacha_service.perform_draw(
                     pool,
@@ -767,11 +757,6 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str):
                     pool_manager.get_3star_weapons(),
                     count=SINGLE_COUNT,
                 )
-                # 记录5星
-                for item in results:
-                    if item.get("star") == 5:
-                        item["pool_type"] = pool_type
-                        await data_manager.add_five_star_record(uid, ev.bot_id, item)
                 all_results.append((i, results))
             except Exception as e:
                 logger.error(f"[模拟抽卡] 百连第{i + 1}次抽卡失败: {e}")
@@ -804,7 +789,7 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str):
         # 收集成功的图片
         images = []
         for result in render_results:
-            if isinstance(result, Exception):
+            if isinstance(result, BaseException):
                 continue
             idx, img_bytes = result
             if img_bytes:
@@ -815,7 +800,7 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str):
 
         # 保存保底数据和每日计数
         await data_manager.save_pity_data(uid, pool_type, pity_data)
-        await data_manager.add_daily_count(uid, pool_type, BAILIAN_COUNT)
+        await data_manager.add_daily_count(uid, pool_type, BAILIAN_DRAWS)
 
         if not images:
             at_sender = True if ev.group_id else False
@@ -872,117 +857,138 @@ async def draw_bailian_fullmatch(bot: Bot, ev: Event):
     await _do_bailian(bot, ev, pool_type, pool_type_name)
 
 
-# ==================== 模拟抽卡记录 ====================
-@sv_gacha.on_fullmatch(("模拟抽卡记录",), block=True)
-async def draw_sim_gacha_log(bot: Bot, ev: Event):
-    """渲染模拟抽卡记录图片（xwuid风格）"""
-    uid = ev.user_id
+# ==================== 挂载模拟抽卡帮助到 XWUID 帮助 ====================
+_XWUID_HELP_MODULE_NAMES = (
+    "plugins.XutheringWavesUID.XutheringWavesUID.wutheringwaves_help.get_help",
+    "XutheringWavesUID.XutheringWavesUID.wutheringwaves_help.get_help",
+)
+_XWUID_ORIG_ATTR = "_wgs_orig_get_help_data"
 
-    # 检查功能总开关
-    if not GachaSimConfig.get_config("GachaSimEnabled").data:
-        at_sender = True if ev.group_id else False
-        await bot.send("模拟抽卡功能已关闭", at_sender)
+
+def _get_xwuid_help_module() -> Optional[ModuleType]:
+    for name in _XWUID_HELP_MODULE_NAMES:
+        mod = sys.modules.get(name)
+        if mod is not None:
+            return mod
+    return None
+
+
+def _wrap_help_fn(fn: Callable[..., Any]) -> Callable[[], Dict[str, Any]]:
+    def _call() -> Dict[str, Any]:
+        res: Any = fn()
+        out: Dict[str, Any] = {}
+        if isinstance(res, dict):
+            for k, v in res.items():
+                if isinstance(k, str):
+                    out[k] = v
+        return out
+    return _call
+
+
+def _is_our_wrapper(fn: Any) -> bool:
+    return callable(fn) and bool(vars(fn).get("_wgs_wrapper", False))
+
+
+def _load_raw_from_file(mod: ModuleType) -> Optional[Callable[..., Any]]:
+    """从模块源文件在独立命名空间读取未包装原函数（不修改 sys.modules 与目标模块）"""
+    if mod.__file__ is None:
+        return None
+    spec = importlib.util.spec_from_file_location(mod.__name__, mod.__file__)
+    if spec is None or spec.loader is None:
+        return None
+    tmp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tmp_mod)
+    fn = vars(tmp_mod).get("get_help_data")
+    return fn if callable(fn) else None
+
+
+def _resolve_raw_get_help_data(mod: ModuleType) -> Optional[Callable[..., Any]]:
+    """返回未包装原始函数：优先缓存的原始引用，其次当前未被包装的模块函数，最后从源文件读取"""
+    ns = vars(mod)
+    raw = ns.get(_XWUID_ORIG_ATTR)
+    if callable(raw):
+        return raw
+    cur_fn = ns.get("get_help_data")
+    if callable(cur_fn) and not _is_our_wrapper(cur_fn) and cur_fn.__name__ != "wrapped_get_help_data":
+        return cur_fn
+    return _load_raw_from_file(mod)
+
+
+def _unhook_xwuid_help() -> None:
+    """还原 XWUID 原始 get_help_data 与 plugin_help（幂等，恢复后再移除缓存键）"""
+    mod = _get_xwuid_help_module()
+    if mod is None:
+        return
+    ns = vars(mod)
+    raw = _resolve_raw_get_help_data(mod)
+    if callable(raw):
+        ns["get_help_data"] = raw
+        ns["plugin_help"] = raw()
+    else:
+        plugin_help = ns.get("plugin_help")
+        if isinstance(plugin_help, dict):
+            plugin_help.pop("模拟抽卡", None)
+    ns.pop(_XWUID_ORIG_ATTR, None)
+
+
+def _apply_xwuid_help_hook() -> None:
+    """按 GachaSimInjectHelp 开关把模拟抽卡帮助挂载到 XWUID 帮助（先还原再挂，绝不叠加）"""
+    _unhook_xwuid_help()
+    if not GachaSimConfig.get_config("GachaSimInjectHelp").data:
         return
 
-    # 获取5星历史记录
-    records = await data_manager.get_five_star_history(uid, limit=100)
+    mod = _get_xwuid_help_module()
+    if mod is None:
+        logger.warning("[模拟抽卡] 未找到 XWUID 帮助模块，本次未挂载模拟抽卡帮助")
+        return
 
-    # 获取特征码
-    signature_code = await data_manager.get_signature(uid) or ""
+    raw_orig = _resolve_raw_get_help_data(mod)
+    if not callable(raw_orig):
+        logger.warning("[模拟抽卡] 获取 XWUID 原始 get_help_data 失败，本次未挂载")
+        return
+    orig_fn = _wrap_help_fn(raw_orig)
 
-    # 渲染图片
-    img_bytes = await render_gacha_log_image(
-        records,
-        signature_code=signature_code,
-    )
-
-    at_sender = True if ev.group_id else False
-    if img_bytes:
-        await bot.send(MessageSegment.image(img_bytes), at_sender=at_sender)
-    else:
-        # 回退文本
-        if not records:
-            msg = "暂无抽卡记录，快去抽卡吧~\n\n使用「ww抽卡」开始模拟抽卡！"
-        else:
-            msg = f"你有 {len(records)} 条5星记录~\n\n"
-            for r in records[-10:]:
-                up_tag = " [UP]" if r.get('is_up') else ""
-                msg += f"★{r['star']} {r['name']}{up_tag}\n"
-        at_sender = True if ev.group_id else False
-        await bot.send(msg, at_sender)
-
-
-# 强兼xw
-import sys
-import json as _json
-from pathlib import Path as _Path
-from importlib import import_module as _import_module, invalidate_caches as _invalidate_caches
-
-
-def _inject_gacha_help_to_xwuid():
-    """将抽卡帮助注入到 XutheringWavesUID 帮助图（取决于配置开关）"""
     try:
-        # 检查配置开关
-        from .gacha_sim_config import GachaSimConfig
-        if not GachaSimConfig.get_config("GachaSimInjectHelp").data:
-            return
-
-
-
-        # 读取 WavesGachaSim 的 help.json
-        gacha_help_json = _Path(__file__).parent / "gacha_help" / "help.json"
-        if not gacha_help_json.exists():
-            return
-
-        with open(gacha_help_json, "r", encoding="utf-8") as f:
-            gacha_data = _json.load(f)
-
-        wavesgacha_help = (
-            gacha_data.get("卡池管理", {}).get("data", [])
-            + gacha_data.get("限定抽卡", {}).get("data", [])
-            + gacha_data.get("常驻抽卡", {}).get("data", [])
+        help_json_path = Path(__file__).parent / "gacha_help" / "help.json"
+        gacha_data = json.loads(help_json_path.read_text(encoding="utf-8"))
+        wavesgacha_items = (
+            gacha_data["限定抽卡"]["data"]
+            + gacha_data["常驻抽卡"]["data"]
+            + gacha_data["卡池管理"]["data"]
         )
+    except (OSError, ValueError, KeyError) as e:
+        logger.warning(f"[模拟抽卡] 读取模拟抽卡 help.json 失败，未挂载: {e}")
+        return
 
-        if not wavesgacha_help:
-            return
+    if not wavesgacha_items:
+        return
 
-        # 直接从 sys.modules 拿模块对象（确保是 gsuid_core 加载时的那个）
-        xwuid_help = sys.modules.get("plugins.XutheringWavesUID.XutheringWavesUID.wutheringwaves_help.get_help")
-        if xwuid_help is None:
+    extra_group = {
+        "desc": "鸣潮模拟抽卡 — 试试你的运气吧！",
+        "data": wavesgacha_items,
+    }
 
-            return
+    def _wrapped_get_help_data() -> Dict[str, Any]:
+        # 直接调用闭包内的原始函数，绝不回查模块属性，避免自递归与多层嵌套
+        data = dict(orig_fn())
+        data["模拟抽卡"] = extra_group
+        return data
 
-
-
-        def wrapped_get_help_data():
-            """包装 XutheringWavesUID 的 get_help_data，注入抽卡帮助"""
-            result = xwuid_help.get_help_data()
-            if "模拟抽卡" not in result:
-                result["模拟抽卡"] = {
-                    "desc": "鸣潮模拟抽卡 — 试试你的运气吧！",
-                    "data": wavesgacha_help,
-                }
-            return result
-
-        xwuid_help.get_help_data = wrapped_get_help_data
-
-        # 同时直接修改 plugin_help 字典（双重保险）
-        if "模拟抽卡" not in xwuid_help.plugin_help:
-            xwuid_help.plugin_help["模拟抽卡"] = {
-                "desc": "鸣潮模拟抽卡 — 试试你的运气吧！",
-                "data": wavesgacha_help,
-            }
-        _invalidate_caches()
-
-    except Exception:
-        pass
+    vars(_wrapped_get_help_data)["_wgs_wrapper"] = True
+    ns = vars(mod)
+    ns[_XWUID_ORIG_ATTR] = raw_orig
+    ns["get_help_data"] = _wrapped_get_help_data
+    ns["plugin_help"] = _wrapped_get_help_data()
+    logger.info("[模拟抽卡] 已将模拟抽卡帮助附加到 XutheringWavesUID 帮助")
 
 
-# 延迟注入，等 XutheringWavesUID 完全加载后再操作
-try:
-    import asyncio as _asyncio
-    loop = _asyncio.get_running_loop()
-    loop.call_later(3.0, _inject_gacha_help_to_xwuid)
-except RuntimeError:
-    # 没有运行中的事件循环（同步导入场景），直接尝试注入
-    _inject_gacha_help_to_xwuid()
+@on_core_start
+async def _on_start_xwuid_help_hook() -> None:
+    """Core 启动或插件热重载时按开关挂载（此时全部插件已导入）"""
+    _apply_xwuid_help_hook()
+
+
+@on_core_shutdown
+async def _on_shutdown_xwuid_help_hook() -> None:
+    """Core 停机或插件热重载卸载时还原 XWUID 帮助"""
+    _unhook_xwuid_help()

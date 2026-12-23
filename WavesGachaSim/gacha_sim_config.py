@@ -2,14 +2,14 @@
 
 from typing import Dict
 
-from gsuid_core.utils.plugins_config.gs_config import StringConfig
+from gsuid_core.data_store import get_res_path
 from gsuid_core.utils.plugins_config.models import (
     GSC,
     GsIntConfig,
-    GsBoolConfig,
     GsStrConfig,
+    GsBoolConfig,
 )
-from gsuid_core.data_store import get_res_path
+from gsuid_core.utils.plugins_config.gs_config import StringConfig
 
 # 插件专属配置目录
 GACHA_SIM_MAIN_PATH = get_res_path() / "WavesGachaSim"
