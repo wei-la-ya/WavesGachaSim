@@ -61,7 +61,7 @@ git clone https://github.com/wei-la-ya/WavesGachaSim.git
 | `GachaSimManualPool2` | 空 | 手动指定模式下的卡池 2（留空不启用） |
 | `GachaSimManualPool3` | 空 | 手动指定模式下的卡池 3（留空不启用） |
 | `GachaSimUserSwitchAll` | ✅ 开启 | 用户可切换全部卡池（关闭则仅限配置范围内） |
-| `GachaSimInjectHelp` | ❌ 关闭 | 是否把模拟抽卡帮助附加到 XWUID 帮助图（需安装并启用 XWUID） |
+| `GachaSimInjectHelp` | ❌ 关闭 | 把模拟抽卡帮助挂载到 XWUID 帮助图（需支持子帮助挂载的新版 Core 与 XWUID；Web 修改后重载本插件生效） |
 
 ## 📂 项目结构
 
