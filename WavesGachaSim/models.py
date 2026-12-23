@@ -1,10 +1,11 @@
 """鸣潮抽卡模拟器 - 数据库模型"""
+
 import uuid
 from typing import Optional
 from datetime import date
 
 from sqlmodel import Field, col, select
-from sqlalchemy import and_, delete, update, inspect as sa_inspect
+from sqlalchemy import UniqueConstraint, and_, update, inspect as sa_inspect
 from sqlalchemy.engine import Connection, CursorResult
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -39,12 +40,8 @@ async def _migrate_legacy_tablenames() -> None:
                 continue
             # SQLite/MySQL 表名不区分大小写，直接大小写改名会报同名已存在；经唯一临时名两步改
             tmp_name = f"_wgs_tmp_{new_name}_{uuid.uuid4().hex[:8]}"
-            conn.exec_driver_sql(
-                f"ALTER TABLE {preparer.quote(old_name)} RENAME TO {preparer.quote(tmp_name)}"
-            )
-            conn.exec_driver_sql(
-                f"ALTER TABLE {preparer.quote(tmp_name)} RENAME TO {preparer.quote(new_name)}"
-            )
+            conn.exec_driver_sql(f"ALTER TABLE {preparer.quote(old_name)} RENAME TO {preparer.quote(tmp_name)}")
+            conn.exec_driver_sql(f"ALTER TABLE {preparer.quote(tmp_name)} RENAME TO {preparer.quote(new_name)}")
             tables.discard(old_name)
             tables.add(new_name)
             logger.info(f"[模拟抽卡] 表名迁移完成: {old_name} -> {new_name}")
@@ -114,35 +111,23 @@ class GachaSimPity(BaseIDModel, table=True):
         updated = result.rowcount if isinstance(result, CursorResult) else 0
 
         if updated == 0:
-            session.add(cls(
-                user_id=user_id,
-                pool_type=pool_type,
-                current_count=current_count,
-                pity4=pity4,
-                guaranteed5=guaranteed5,
-                guaranteed4=guaranteed4,
-                total_count=total_count,
-            ))
-
-    @classmethod
-    @with_session
-    async def reset_pity(
-        cls,
-        session: AsyncSession,
-        user_id: str,
-        pool_type: str,
-    ) -> None:
-        """重置保底"""
-        stmt = delete(cls).where(
-            and_(col(cls.user_id) == user_id, col(cls.pool_type) == pool_type)
-        )
-        await session.execute(stmt)
+            session.add(
+                cls(
+                    user_id=user_id,
+                    pool_type=pool_type,
+                    current_count=current_count,
+                    pity4=pity4,
+                    guaranteed5=guaranteed5,
+                    guaranteed4=guaranteed4,
+                    total_count=total_count,
+                )
+            )
 
 
 class GachaSimPool(BaseIDModel, table=True):
     """卡池选择表"""
 
-    __table_args__ = {"extend_existing": True}
+    __table_args__ = (UniqueConstraint("user_id", "pool_type"), {"extend_existing": True})
 
     user_id: str = Field(title="用户ID")
     bot_id: str = Field(default="", title="平台")
@@ -158,9 +143,7 @@ class GachaSimPool(BaseIDModel, table=True):
         pool_type: str,
     ) -> Optional[str]:
         """获取用户选择的卡池ID"""
-        stmt = select(cls).where(
-            and_(col(cls.user_id) == user_id, col(cls.pool_type) == pool_type)
-        )
+        stmt = select(cls).where(and_(col(cls.user_id) == user_id, col(cls.pool_type) == pool_type))
         result = await session.execute(stmt)
         record = result.scalars().first()
         return record.selected_pool_id if record else None
@@ -184,11 +167,13 @@ class GachaSimPool(BaseIDModel, table=True):
         updated = result.rowcount if isinstance(result, CursorResult) else 0
 
         if updated == 0:
-            session.add(cls(
-                user_id=user_id,
-                pool_type=pool_type,
-                selected_pool_id=pool_id,
-            ))
+            session.add(
+                cls(
+                    user_id=user_id,
+                    pool_type=pool_type,
+                    selected_pool_id=pool_id,
+                )
+            )
 
 
 class GachaSimDaily(BaseIDModel, table=True):
@@ -251,18 +236,20 @@ class GachaSimDaily(BaseIDModel, table=True):
         updated = result.rowcount if isinstance(result, CursorResult) else 0
 
         if updated == 0:
-            session.add(cls(
-                user_id=user_id,
-                pool_type=pool_type,
-                date=cls._today(),
-                count=count,
-            ))
+            session.add(
+                cls(
+                    user_id=user_id,
+                    pool_type=pool_type,
+                    date=cls._today(),
+                    count=count,
+                )
+            )
 
 
 class GachaSimSignature(BaseIDModel, table=True):
     """用户特征码表"""
 
-    __table_args__ = {"extend_existing": True}
+    __table_args__ = (UniqueConstraint("signature_code"), {"extend_existing": True})
 
     user_id: str = Field(title="用户ID")
     bot_id: str = Field(default="", title="平台")
@@ -290,11 +277,7 @@ class GachaSimSignature(BaseIDModel, table=True):
         code: str,
     ) -> None:
         """设置/更新用户特征码"""
-        stmt = (
-            update(cls)
-            .where(col(cls.user_id) == user_id)
-            .values(signature_code=code)
-        )
+        stmt = update(cls).where(col(cls.user_id) == user_id).values(signature_code=code)
         result = await session.execute(stmt)
         updated = result.rowcount if isinstance(result, CursorResult) else 0
 

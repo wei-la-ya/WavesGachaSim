@@ -1,17 +1,16 @@
 """鸣潮模拟抽卡 - 帮助一览注册与父插件子帮助挂载"""
-import json
-from typing import Dict
-from pathlib import Path
+
+from typing import Dict, List
 
 from PIL import Image
 
 from gsuid_core.sv import get_plugin_available_prefix
 from gsuid_core.help import utils as _help_utils
 from gsuid_core.logger import logger
-from gsuid_core.help.model import PluginHelp
+from gsuid_core.help.model import PluginSV, PluginHelp
 from gsuid_core.help.utils import register_help
 
-from .get_help import ICON, HELP_DATA
+from .get_help import ICON, get_help_data
 from ..gacha_sim_config import GachaSimConfig
 
 PLUGIN_NAME = "WavesGachaSim"
@@ -27,17 +26,12 @@ register_help(PLUGIN_NAME, f"{get_plugin_available_prefix(PLUGIN_NAME)}模拟抽
 
 
 def _load_sub_help() -> Dict[str, PluginHelp]:
-    help_json_path = Path(HELP_DATA)
-    try:
-        gacha_data = json.loads(help_json_path.read_text(encoding="utf-8"))
-        items = (
-            gacha_data["限定抽卡"]["data"]
-            + gacha_data["常驻抽卡"]["data"]
-            + gacha_data["卡池管理"]["data"]
-        )
-    except (OSError, ValueError, KeyError) as e:
-        logger.warning(f"[模拟抽卡] 读取模拟抽卡 help.json 失败: {e}")
-        return {}
+    gacha_data = get_help_data()
+    items: List[PluginSV] = []
+    for key in ("限定抽卡", "常驻抽卡", "卡池管理"):
+        group = gacha_data.get(key)
+        if group and isinstance(group.get("data"), list):
+            items.extend(group["data"])
     if not items:
         return {}
     return {SUB_HELP_GROUP: {"desc": "鸣潮模拟抽卡 — 试试你的运气吧！", "data": items}}

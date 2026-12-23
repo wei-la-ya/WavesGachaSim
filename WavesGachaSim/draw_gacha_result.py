@@ -1,11 +1,12 @@
 """鸣潮抽卡模拟器 - PIL 图片渲染（统一在 Core 线程池内执行）"""
+
 import os
 import json
 import uuid
 import asyncio
 import hashlib
 from io import BytesIO
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 from pathlib import Path
 from functools import lru_cache
 from dataclasses import dataclass
@@ -19,6 +20,8 @@ from gsuid_core.logger import logger
 from gsuid_core.data_store import get_res_path
 from gsuid_core.utils.fonts.fonts import core_font
 from gsuid_core.utils.image.convert import convert_img
+
+from .pool_types import DrawItem, GachaPool
 
 try:
     from XutheringWavesUID.XutheringWavesUID.utils.name_convert import (
@@ -53,10 +56,10 @@ _weapon_type_cache: Dict[str, int] = {}
 # 武器类型图标文件名映射
 _WEAPON_TYPE_ICON_FILES = {
     1: "1_broadblade",  # 长刃
-    2: "2_sword",       # 迅刀
-    3: "3_pistols",     # 佩枪
-    4: "4_gauntlets",   # 臂铠
-    5: "5_rectifier",   # 音感仪
+    2: "2_sword",  # 迅刀
+    3: "3_pistols",  # 佩枪
+    4: "4_gauntlets",  # 臂铠
+    5: "5_rectifier",  # 音感仪
 }
 
 # attributeId 到元素名称的映射
@@ -321,7 +324,7 @@ async def get_xwuid_current_uid(user_id: str, bot_id: str) -> str:
 
 @to_thread
 def _render_gacha_result_pil(
-    results: List[Dict[str, Any]],
+    results: List[DrawItem],
     pool_name: str,
     signature_code: str,
     draw_type: int,
@@ -330,9 +333,7 @@ def _render_gacha_result_pil(
 ) -> Image.Image:
     """同步绘制抽卡结果图（在 Core 线程池执行），1920x1080 原生分辨率"""
     five_pities = [
-        int(r["pity_count"])
-        for r in results
-        if int(r.get("star", 0)) == 5 and int(r.get("pity_count", 0)) > 0
+        int(r.get("pity_count", 0)) for r in results if int(r.get("star", 0)) == 5 and int(r.get("pity_count", 0)) > 0
     ]
 
     items = []
@@ -341,14 +342,18 @@ def _render_gacha_result_pil(
         name = str(r.get("name", ""))
         item_type = str(r.get("type", "character"))
         icon_id = _get_weapon_subtype(name) if item_type == "weapon" else _get_char_element(name)
-        icon_layer = _result_icon_layer("weapon" if item_type == "weapon" else "character", icon_id) if icon_id else None
-        items.append({
-            "star": star,
-            "name": name,
-            "is_up": bool(r.get("is_up", False)),
-            "image_file": _find_image_file(name, item_type, str(r.get("resource_id", "") or "")),
-            "icon": icon_layer,
-        })
+        icon_layer = (
+            _result_icon_layer("weapon" if item_type == "weapon" else "character", icon_id) if icon_id else None
+        )
+        items.append(
+            {
+                "star": star,
+                "name": name,
+                "is_up": bool(r.get("is_up", False)),
+                "image_file": _find_image_file(name, item_type, str(r.get("resource_id", "") or "")),
+                "icon": icon_layer,
+            }
+        )
 
     # 排序: 当期UP五星 > 非UP五星 > 当期UP四星 > 非UP四星 > 三星
     def _sort_key(item: dict) -> int:
@@ -395,8 +400,13 @@ def _render_gacha_result_pil(
             # 无立绘时显示名称占位
             pf = core_font(20, 600)
             ImageDraw.Draw(canvas).text(
-                (fx + 132.5, fy + 180), item["name"], font=pf, fill=(235, 225, 205),
-                stroke_width=1, stroke_fill=(30, 26, 40), anchor="mm",
+                (fx + 132.5, fy + 180),
+                item["name"],
+                font=pf,
+                fill=(235, 225, 205),
+                stroke_width=1,
+                stroke_fill=(30, 26, 40),
+                anchor="mm",
             )
 
         canvas.alpha_composite(bandiao, (round(fx), round(fy + 19)))
@@ -412,33 +422,53 @@ def _render_gacha_result_pil(
     if five_pities:
         out_text = "出五星:第" + "抽、第".join(str(p) for p in five_pities) + "抽"
         draw.text(
-            (1905, 24), out_text, font=core_font(22, 700), fill=(235, 198, 110),
-            stroke_width=1, stroke_fill=(0, 0, 0), anchor="rt",
+            (1905, 24),
+            out_text,
+            font=core_font(22, 700),
+            fill=(235, 198, 110),
+            stroke_width=1,
+            stroke_fill=(0, 0, 0),
+            anchor="rt",
         )
         if pity_after is not None:
             draw.text(
-                (1905, 56), f"已抽{pity_after}抽", font=core_font(22, 700), fill=(211, 188, 142),
-                stroke_width=1, stroke_fill=(0, 0, 0), anchor="rt",
+                (1905, 56),
+                f"已抽{pity_after}抽",
+                font=core_font(22, 700),
+                fill=(211, 188, 142),
+                stroke_width=1,
+                stroke_fill=(0, 0, 0),
+                anchor="rt",
             )
     elif pity_after is not None:
         draw.text(
-            (1905, 24), f"已抽{pity_after}抽", font=core_font(22, 700), fill=(211, 188, 142),
-            stroke_width=1, stroke_fill=(0, 0, 0), anchor="rt",
+            (1905, 24),
+            f"已抽{pity_after}抽",
+            font=core_font(22, 700),
+            fill=(211, 188, 142),
+            stroke_width=1,
+            stroke_fill=(0, 0, 0),
+            anchor="rt",
         )
 
     code_value = display_uid or signature_code
     code_text = f"特征码: {code_value}" if code_value else ""
     if code_text:
         draw.text(
-            (1905, 1073), code_text, font=core_font(20, 700), fill=(255, 255, 255),
-            stroke_width=1, stroke_fill=(0, 0, 0), anchor="rs",
+            (1905, 1073),
+            code_text,
+            font=core_font(20, 700),
+            fill=(255, 255, 255),
+            stroke_width=1,
+            stroke_fill=(0, 0, 0),
+            anchor="rs",
         )
 
     return canvas.convert("RGB")
 
 
 async def render_gacha_result(
-    results: List[Dict[str, Any]],
+    results: List[DrawItem],
     pool_name: str,
     signature_code: str = "",
     draw_type: int = 10,
@@ -460,9 +490,7 @@ async def render_gacha_result(
         图片 bytes, 或 None (渲染失败)
     """
     try:
-        img = await _render_gacha_result_pil(
-            results, pool_name, signature_code, draw_type, display_uid, pity_after
-        )
+        img = await _render_gacha_result_pil(results, pool_name, signature_code, draw_type, display_uid, pity_after)
         return await convert_img(img)
     except Exception as e:
         logger.error(f"[模拟抽卡] 抽卡结果 PIL 渲染失败: {e}")
@@ -470,7 +498,7 @@ async def render_gacha_result(
 
 
 def format_text_result(
-    results: List[Dict[str, Any]],
+    results: List[DrawItem],
     pool_name: str,
     signature_code: str = "",
 ) -> str:
@@ -534,12 +562,12 @@ def _clean_pool_title(raw_name: str) -> str:
 
 
 def _build_pool_select_cards(
-    pools: List[Dict[str, Any]],
+    pools: List[GachaPool],
     start_idx: int,
 ) -> List[_PoolSelectCard]:
     cards: List[_PoolSelectCard] = []
     for idx, p in enumerate(pools, start_idx):
-        up5_names = "、".join(item["name"] for item in p.get("up", {}).get("5star", []) if item.get("name"))
+        up5_names = "、".join(item["name"] for item in p["up"]["5star"] if item["name"])
         start_time = p.get("startTime", "")
         end_time = p.get("endTime", "")
         time_range = ""
@@ -575,16 +603,23 @@ def _is_allowed_cover_url(url: str) -> bool:
     return parts.scheme == "https" and (host == "kurobbs.com" or host.endswith(".kurobbs.com"))
 
 
+def _safe_mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return -1.0
+
+
 @to_thread
 def _evict_pool_pics(keep_paths: set[str], cache_dir: Path) -> None:
     """超出容量上限时按修改时间淘汰最旧封面，保留本次使用的封面"""
-    files = [
-        p for p in cache_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in _COVER_EXTS
-    ]
+    try:
+        files = [p for p in cache_dir.iterdir() if p.suffix.lower() in _COVER_EXTS]
+    except OSError:
+        return
     if len(files) <= _COVER_CACHE_MAX_FILES:
         return
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    files.sort(key=_safe_mtime, reverse=True)
     kept = 0
     for fp in files:
         kept += 1
@@ -871,14 +906,22 @@ def _draw_section_header(
     title_font = core_font(30, 700)
     draw.text((_PS_MARGIN_X + 16, cy), title, font=title_font, fill=_PS_INK, anchor="lm")
     title_w = title_font.getlength(title)
-    draw.text((_PS_MARGIN_X + 16 + title_w + 14, cy + 1), f"共 {count} 个", font=core_font(20, 400), fill=_PS_MUTED, anchor="lm")
+    draw.text(
+        (_PS_MARGIN_X + 16 + title_w + 14, cy + 1),
+        f"共 {count} 个",
+        font=core_font(20, 400),
+        fill=_PS_MUTED,
+        anchor="lm",
+    )
 
     cmd_font = core_font(20, 630)
     pill_w = round(cmd_font.getlength(cmd)) + 32
     right = _PS_W - _PS_MARGIN_X
     pill_right = right
     pill_left = pill_right - pill_w
-    draw.rounded_rectangle((pill_left, cy - 19, pill_right, cy + 19), radius=19, fill=(241, 232, 213), outline=(221, 205, 172), width=1)
+    draw.rounded_rectangle(
+        (pill_left, cy - 19, pill_right, cy + 19), radius=19, fill=(241, 232, 213), outline=(221, 205, 172), width=1
+    )
     draw.text((pill_left + pill_w / 2, cy), cmd, font=cmd_font, fill=_PS_GOLD_DEEP, anchor="mm")
     draw.text((pill_left - 10, cy + 1), "发送", font=core_font(19, 400), fill=_PS_MUTED, anchor="rm")
 
@@ -960,7 +1003,9 @@ def _render_pool_select_pil(
             _draw_pool_card(canvas, card, cover, (x, y), is_selected)
 
     if not section_layout:
-        draw.text((_PS_W / 2, header_h + 100), "当前没有可用的限定卡池", font=core_font(26, 630), fill=_PS_SUB, anchor="mm")
+        draw.text(
+            (_PS_W / 2, header_h + 100), "当前没有可用的限定卡池", font=core_font(26, 630), fill=_PS_SUB, anchor="mm"
+        )
 
     draw.line((_PS_MARGIN_X, footer_line_y, _PS_W - _PS_MARGIN_X, footer_line_y), fill=(222, 208, 181), width=1)
 
@@ -977,8 +1022,8 @@ def _render_pool_select_pil(
 
 
 async def render_pool_select(
-    char_pools: List[Dict[str, Any]],
-    weapon_pools: List[Dict[str, Any]],
+    char_pools: List[GachaPool],
+    weapon_pools: List[GachaPool],
     selected_char_id: str = "",
     selected_weapon_id: str = "",
     start_index: int = 1,
@@ -998,12 +1043,11 @@ async def render_pool_select(
     Returns:
         图片 bytes, 或 None (渲染失败)
     """
-    char_cards = _build_pool_select_cards(char_pools, start_index)
-    # 武器池选择逻辑从 1 开始索引，编号必须独立从 1 起
-    weapon_cards = _build_pool_select_cards(weapon_pools, 1)
-    cover_files = await _prepare_pool_cover_files([c.pic for c in char_cards + weapon_cards if c.pic])
-
     try:
+        char_cards = _build_pool_select_cards(char_pools, start_index)
+        # 武器池选择逻辑从 1 开始索引，编号必须独立从 1 起
+        weapon_cards = _build_pool_select_cards(weapon_pools, 1)
+        cover_files = await _prepare_pool_cover_files([c.pic for c in char_cards + weapon_cards if c.pic])
         img = await _render_pool_select_pil(
             char_cards,
             weapon_cards,
@@ -1013,6 +1057,6 @@ async def render_pool_select(
             cover_files,
         )
         return await convert_img(img)
-    except (OSError, ValueError) as e:
+    except Exception as e:
         logger.error(f"[模拟抽卡] 卡池选择 PIL 渲染失败: {e}")
         return None

@@ -1,6 +1,9 @@
 """鸣潮抽卡模拟器 - 核心抽卡逻辑"""
+
 import random
-from typing import Any, Dict, List, TypedDict
+from typing import List, TypedDict
+
+from .pool_types import DrawItem, GachaPool
 
 
 class PityData(TypedDict):
@@ -17,7 +20,7 @@ class GachaService:
     # 五星基础概率
     BASE_5STAR_RATE = 0.008  # 0.8%
     # 4星基础概率
-    BASE_4STAR_RATE = 0.06   # 6%
+    BASE_4STAR_RATE = 0.06  # 6%
 
     @staticmethod
     def calculate_5star_rate(pity_count: int) -> float:
@@ -66,9 +69,9 @@ class GachaService:
 
     def draw_5star(
         self,
-        pool: Dict[str, Any],
+        pool: GachaPool,
         guaranteed: bool = False,
-    ) -> Dict[str, Any]:
+    ) -> DrawItem:
         """
         抽取5星
         - 限定角色池: guaranteed → 必出UP；否则50/50
@@ -82,44 +85,64 @@ class GachaService:
         if pool_type == "limited_char":
             if guaranteed and up_items:
                 item = random.choice(up_items)
-                return {"star": 5, "name": item["name"], "is_up": True,
-                        "type": item.get("type", "character"),
-                        "resource_id": item.get("resource_id", "")}
+                return {
+                    "star": 5,
+                    "name": item["name"],
+                    "is_up": True,
+                    "type": item.get("type", "character"),
+                    "resource_id": item.get("resource_id", ""),
+                }
             # 50/50
             if up_items and random.random() < 0.5:
                 item = random.choice(up_items)
-                return {"star": 5, "name": item["name"], "is_up": True,
-                        "type": item.get("type", "character"),
-                        "resource_id": item.get("resource_id", "")}
+                return {
+                    "star": 5,
+                    "name": item["name"],
+                    "is_up": True,
+                    "type": item.get("type", "character"),
+                    "resource_id": item.get("resource_id", ""),
+                }
             # 歪了
             if standard_5star:
                 item = random.choice(standard_5star)
-                return {"star": 5, "name": item["name"], "is_up": False,
-                        "type": item.get("type", "character"),
-                        "resource_id": item.get("resource_id", "")}
+                return {
+                    "star": 5,
+                    "name": item["name"],
+                    "is_up": False,
+                    "type": item.get("type", "character"),
+                    "resource_id": item.get("resource_id", ""),
+                }
 
         elif pool_type == "limited_weapon":
             # 武器池必出UP
             if up_items:
                 item = random.choice(up_items)
-                return {"star": 5, "name": item["name"], "is_up": True,
-                        "type": item.get("type", "weapon"),
-                        "resource_id": item.get("resource_id", "")}
+                return {
+                    "star": 5,
+                    "name": item["name"],
+                    "is_up": True,
+                    "type": item.get("type", "weapon"),
+                    "resource_id": item.get("resource_id", ""),
+                }
 
         # 常驻池 / fallback
         if standard_5star:
             item = random.choice(standard_5star)
-            return {"star": 5, "name": item["name"], "is_up": False,
-                    "type": item.get("type", "character"),
-                    "resource_id": item.get("resource_id", "")}
+            return {
+                "star": 5,
+                "name": item["name"],
+                "is_up": False,
+                "type": item.get("type", "character"),
+                "resource_id": item.get("resource_id", ""),
+            }
 
         return {"star": 5, "name": "未知", "is_up": False, "type": "character", "resource_id": ""}
 
     def draw_4star(
         self,
-        pool: Dict[str, Any],
+        pool: GachaPool,
         guaranteed: bool = False,
-    ) -> Dict[str, Any]:
+    ) -> DrawItem:
         """
         抽取4星
         - 限定池: guaranteed 或 50% 出 UP四星，否则出 standard4star
@@ -132,36 +155,48 @@ class GachaService:
         if pool_type in ("limited_char", "limited_weapon"):
             if up_items and (guaranteed or random.random() < 0.5):
                 item = random.choice(up_items)
-                return {"star": 4, "name": item["name"], "is_up": True,
-                        "type": item.get("type", "character"),
-                        "resource_id": item.get("resource_id", "")}
+                return {
+                    "star": 4,
+                    "name": item["name"],
+                    "is_up": True,
+                    "type": item.get("type", "character"),
+                    "resource_id": item.get("resource_id", ""),
+                }
             if standard_4star:
                 item = random.choice(standard_4star)
-                return {"star": 4, "name": item["name"], "is_up": False,
-                        "type": item.get("type", "character"),
-                        "resource_id": item.get("resource_id", "")}
+                return {
+                    "star": 4,
+                    "name": item["name"],
+                    "is_up": False,
+                    "type": item.get("type", "character"),
+                    "resource_id": item.get("resource_id", ""),
+                }
 
         # 常驻池
         if standard_4star:
             item = random.choice(standard_4star)
-            return {"star": 4, "name": item["name"], "is_up": False,
-                    "type": item.get("type", "character"),
-                    "resource_id": item.get("resource_id", "")}
+            return {
+                "star": 4,
+                "name": item["name"],
+                "is_up": False,
+                "type": item.get("type", "character"),
+                "resource_id": item.get("resource_id", ""),
+            }
 
         return {"star": 4, "name": "未知", "is_up": False, "type": "character", "resource_id": ""}
 
-    def draw_3star(self, weapons_3star: List[str]) -> Dict[str, Any]:
+    def draw_3star(self, weapons_3star: List[str]) -> DrawItem:
         """抽取3星武器"""
         name = random.choice(weapons_3star) if weapons_3star else "未知3星武器"
         return {"star": 3, "name": name, "is_up": False, "type": "weapon", "resource_id": ""}
 
     def perform_draw(
         self,
-        pool: Dict[str, Any],
+        pool: GachaPool,
         pity_data: PityData,
         weapons_3star: List[str],
         count: int = 1,
-    ) -> List[Dict[str, Any]]:
+    ) -> List[DrawItem]:
         """
         执行抽卡
 
@@ -174,7 +209,7 @@ class GachaService:
         Returns:
             抽卡结果列表
         """
-        results: List[Dict[str, Any]] = []
+        results: List[DrawItem] = []
 
         current_count = pity_data.get("current_count", 0)
         pity4 = pity_data.get("pity4", 0)

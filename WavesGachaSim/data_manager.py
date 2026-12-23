@@ -1,6 +1,10 @@
 """鸣潮抽卡模拟器 - 数据管理"""
+
 import random
+import asyncio
 from typing import Optional
+
+from sqlalchemy.exc import IntegrityError
 
 from gsuid_core.logger import logger
 
@@ -10,6 +14,10 @@ from .gacha_service import PityData
 
 class DataManager:
     """数据管理器 - 封装数据库操作"""
+
+    def __init__(self) -> None:
+        # 跨用户共享的特征码写入锁，串行化「查重 + 写入」临界区，防两人并发绑同码
+        self.signature_lock: asyncio.Lock = asyncio.Lock()
 
     async def get_pity_data(self, user_id: str, pool_type: str) -> PityData:
         """获取保底数据"""
@@ -69,10 +77,15 @@ class DataManager:
     async def generate_signature(self, user_id: str) -> str:
         """生成随机9位特征码（100000000~999999999），查重后绑定返回"""
         max_attempts = 100
-        for _ in range(max_attempts):
-            code = str(random.randint(100000000, 999999999))
-            if not await self.check_code_exists(code):
-                await self.set_signature(user_id, code)
+        async with self.signature_lock:
+            for _ in range(max_attempts):
+                code = str(random.randint(100000000, 999999999))
+                if await self.check_code_exists(code):
+                    continue
+                try:
+                    await self.set_signature(user_id, code)
+                except IntegrityError:
+                    continue
                 logger.info(f"[模拟抽卡] 用户 {user_id} 生成特征码: {code}")
                 return code
         raise ValueError("无法生成唯一的特征码")
