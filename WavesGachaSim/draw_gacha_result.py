@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 from pathlib import Path
 from functools import lru_cache
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageFilter
@@ -560,6 +561,41 @@ def _build_pool_select_cards(
 
 
 _COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+_COVER_MAX_BYTES = 10 * 1024 * 1024
+_COVER_CACHE_MAX_FILES = 100
+
+
+def _is_allowed_cover_url(url: str) -> bool:
+    """封面仅允许库洛官方 CDN 的 https 地址，阻断内网与非白名单域名"""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    return parts.scheme == "https" and (host == "kurobbs.com" or host.endswith(".kurobbs.com"))
+
+
+@to_thread
+def _evict_pool_pics(keep_paths: set[str], cache_dir: Path) -> None:
+    """超出容量上限时按修改时间淘汰最旧封面，保留本次使用的封面"""
+    files = [
+        p for p in cache_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in _COVER_EXTS
+    ]
+    if len(files) <= _COVER_CACHE_MAX_FILES:
+        return
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    kept = 0
+    for fp in files:
+        kept += 1
+        if kept <= _COVER_CACHE_MAX_FILES:
+            continue
+        if str(fp) in keep_paths:
+            continue
+        try:
+            fp.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning(f"[模拟抽卡] 清理过期封面缓存失败 {fp.name}: {e}")
 
 
 @to_thread
@@ -580,12 +616,15 @@ def _save_cover_atomic(data: bytes, path: Path) -> bool:
 
 
 async def _prepare_pool_cover_files(pic_urls: List[str]) -> Dict[str, Path]:
+    from .api import _get_client
     from .pool_manager import POOL_PIC_CACHE_DIR
 
     found: Dict[str, Path] = {}
     missing: List[tuple[str, Path]] = []
     for url in dict.fromkeys(pic_urls):
-        if not url.startswith(("http://", "https://")):
+        if not _is_allowed_cover_url(url):
+            if url.startswith(("http://", "https://")):
+                logger.warning(f"[模拟抽卡] 封面地址不在允许的 https 域名白名单内，已跳过: {url}")
             continue
         url_hash = hashlib.md5(url.encode()).hexdigest()
         ext = Path(url.split("?", 1)[0]).suffix.lower() or ".jpg"
@@ -603,24 +642,35 @@ async def _prepare_pool_cover_files(pic_urls: List[str]) -> Dict[str, Path]:
 
     if missing:
         sem = asyncio.Semaphore(6)
+        client = _get_client()
 
-        async def _download(client: httpx.AsyncClient, url: str, path: Path) -> None:
+        async def _download(url: str, path: Path) -> None:
             async with sem:
                 try:
-                    resp = await client.get(url)
-                    if resp.status_code == 200 and resp.content:
-                        if await _save_cover_atomic(resp.content, path):
-                            found[url] = path
-                        else:
-                            logger.warning(f"[模拟抽卡] 封面下载内容非有效图片，未缓存: {url}")
+                    async with client.stream("GET", url, follow_redirects=False) as resp:
+                        if resp.status_code != 200:
+                            logger.warning(f"[模拟抽卡] 下载封面失败 {url}: HTTP {resp.status_code}")
+                            return
+                        cl = resp.headers.get("content-length", "")
+                        if cl.isdigit() and int(cl) > _COVER_MAX_BYTES:
+                            logger.warning(f"[模拟抽卡] 封面超过大小上限，跳过下载: {url}")
+                            return
+                        buf = bytearray()
+                        async for chunk in resp.aiter_bytes():
+                            buf.extend(chunk)
+                            if len(buf) > _COVER_MAX_BYTES:
+                                logger.warning(f"[模拟抽卡] 封面下载超过大小上限，已中止: {url}")
+                                return
+                    if buf and await _save_cover_atomic(bytes(buf), path):
+                        found[url] = path
                     else:
-                        logger.warning(f"[模拟抽卡] 下载封面失败 {url}: HTTP {resp.status_code}")
+                        logger.warning(f"[模拟抽卡] 封面下载为空或内容非有效图片，未缓存: {url}")
                 except (httpx.HTTPError, OSError) as e:
                     logger.warning(f"[模拟抽卡] 下载封面异常 {url}: {e}")
 
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
-            await asyncio.gather(*(_download(client, u, p) for u, p in missing))
+        await asyncio.gather(*(_download(u, p) for u, p in missing))
 
+    await _evict_pool_pics({str(p) for p in found.values()}, POOL_PIC_CACHE_DIR)
     return found
 
 

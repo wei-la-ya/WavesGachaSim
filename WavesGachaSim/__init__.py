@@ -58,6 +58,7 @@ def _build_switch_pool_buttons(char_pools: list, weapon_pools: list) -> list:
 
 
 sv_gacha = SV("模拟抽卡V2", priority=1)
+sv_gacha_admin = SV("模拟抽卡V2管理", priority=1, pm=0)
 
 @sv_gacha.on_fullmatch(("模拟抽卡帮助",), block=True)
 async def send_gacha_help(bot: Bot, ev: Event):
@@ -211,8 +212,11 @@ async def _get_available_pools(pool_type: str) -> list:
     return matched_pools if matched_pools else current_pools
 
 
+_pool_options_tasks: set[asyncio.Task[None]] = set()
+
+
 async def _update_pool_options() -> None:
-    """更新手动卡池下拉选项（只写 options 元数据，不改用户已配置的 data 值）"""
+    """更新内存中的手动卡池下拉选项（不落盘、不改用户已配置的 data 值）"""
     try:
         all_pools = await pool_manager.fetch_current_pools()
         up_names = [""]
@@ -227,18 +231,18 @@ async def _update_pool_options() -> None:
         for key in ("GachaSimManualPool1", "GachaSimManualPool2", "GachaSimManualPool3"):
             targets = (GachaSimConfig.get_config(key), GachaSimConfig.config_list.get(key))
             for cfg in targets:
-                if isinstance(cfg, GsStrConfig):
+                if isinstance(cfg, GsStrConfig) and cfg.options != up_names:
                     cfg.options = up_names
-
-        GachaSimConfig.write_config()
     except Exception as e:
         logger.warning(f"[模拟抽卡] 更新手动卡池下拉选项失败: {e}")
 
 
 @on_core_start
 async def _on_start_update_pool_options() -> None:
-    """Core 启动或插件热重载时由生命周期钩子调用"""
-    await _update_pool_options()
+    """Core 启动或插件热重载时后台更新下拉选项，避免外网请求阻塞启动"""
+    task = asyncio.create_task(_update_pool_options())
+    _pool_options_tasks.add(task)
+    task.add_done_callback(_pool_options_tasks.discard)
 
 
 async def _do_draw(
@@ -498,8 +502,7 @@ async def switch_pool(bot: Bot, ev: Event):
                         break
             if limited_weapon_pools:
                 pool_list_text += "\n\n**可选武器卡池：**\n"
-                char_count = len(limited_char_pools)
-                for i, p in enumerate(limited_weapon_pools, char_count + 1):
+                for i, p in enumerate(limited_weapon_pools, 1):
                     pool_list_text += f"{i}. {p.get('name', '未知')}\n"
                 pool_list_text += f"\n回复 `{prefix}切换武器卡池 + 编号` 选择武器池"
             await bot.send_option(pool_list_text, pool_buttons, at_sender=at_sender)
@@ -575,7 +578,11 @@ async def switch_weapon_pool(bot: Bot, ev: Event):
                 pool_list_text += f"{i}. {p.get('name', '未知')}\n"
             pool_list_text += f"\n请回复 `{prefix}切换武器卡池 + 编号` 或 `{prefix}切换武器卡池 + 名称` 来选择武器卡池~"
             if current_weapon:
-                pool_list_text += f"\n\n**当前选择：** {current_weapon}"
+                current_weapon_name = next(
+                    (p.get("name", "") for p in limited_weapon_pools if p.get("id") == current_weapon),
+                    "",
+                )
+                pool_list_text += f"\n\n**当前选择：** {current_weapon_name or current_weapon}"
             if limited_char_pools:
                 pool_list_text += "\n\n**可选角色池：**\n"
                 for i, p in enumerate(limited_char_pools, 1):
@@ -612,7 +619,7 @@ async def switch_weapon_pool(bot: Bot, ev: Event):
         await bot.send(f"未找到匹配 '{user_input}' 的武器卡池，请检查后重试~", at_sender)
 
 
-@sv_gacha.on_command(("更新卡池",), block=True)
+@sv_gacha_admin.on_command(("更新卡池",), block=True)
 async def update_pools(bot: Bot, ev: Event):
     if ev.user_pm > 0:
         return
@@ -658,19 +665,21 @@ async def bind_signature(bot: Bot, ev: Event):
         await bot.send(msg, at_sender)
         return
 
-    # 检查特征码是否已被使用
-    if await data_manager.check_code_exists(user_input):
-        # 检查是否是自己正在绑定自己的码
-        current = await data_manager.get_signature(uid)
-        if current == user_input:
-            msg = f"这个特征码已经是你的了，当前特征码: **{user_input}**"
-        else:
-            msg = "❌ 该特征码已被其他用户绑定，请更换一个~"
-        await bot.send(msg, at_sender)
-        return
+    async with _UserLockContext(uid):
+        # 检查特征码是否已被使用
+        if await data_manager.check_code_exists(user_input):
+            # 检查是否是自己正在绑定自己的码
+            current = await data_manager.get_signature(uid)
+            if current == user_input:
+                msg = f"这个特征码已经是你的了，当前特征码: **{user_input}**"
+            else:
+                msg = "❌ 该特征码已被其他用户绑定，请更换一个~"
+            await bot.send(msg, at_sender)
+            return
 
-    # 绑定特征码
-    await data_manager.set_signature(uid, user_input)
+        # 绑定特征码
+        await data_manager.set_signature(uid, user_input)
+
     msg = f"✅ 特征码绑定成功！\n你的特征码: **{user_input}**"
     await bot.send(msg, at_sender)
 
@@ -734,6 +743,14 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str):
             pool_buttons = _build_switch_pool_buttons(char_pools_show, weapon_pools_show)
             if img:
                 await bot.send_option(img, pool_buttons, at_sender=bool(ev.group_id))
+            else:
+                prefix = get_plugin_available_prefix("WavesGachaSim")
+                pool_list_text = "**可选卡池列表（点击按钮或回复命令切换）：**\n\n"
+                for i, p in enumerate(char_pools_show, 1):
+                    pool_list_text += f"- `{prefix}切换卡池 {i}` {p.get('name', '未知')}\n"
+                for i, p in enumerate(weapon_pools_show, 1):
+                    pool_list_text += f"- `{prefix}切换武器卡池 {i}` {p.get('name', '未知')}\n"
+                await bot.send_option(pool_list_text, pool_buttons, at_sender=bool(ev.group_id))
             return
 
         if not pool:
@@ -802,14 +819,27 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str):
         # 按原始顺序排序
         images.sort(key=lambda x: x[0])
 
-        # 保存保底数据和每日计数
-        await data_manager.save_pity_data(uid, pool_type, pity_data)
-        await data_manager.add_daily_count(uid, pool_type, BAILIAN_DRAWS)
+        actual_draws = len(all_results) * SINGLE_COUNT
 
         if not images:
-            at_sender = True if ev.group_id else False
-            await bot.send("百连抽卡失败，未生成任何图片", at_sender)
+            if all_results and GachaSimConfig.get_config("GachaSimTextFallback").data:
+                pool_name = pool.get("name", "未知卡池")
+                texts = [
+                    format_text_result(r, f"{pool_name} · 第{idx + 1}次十连")
+                    for idx, r, _ in all_results
+                ]
+                for start in range(0, len(texts), 5):
+                    await bot.send("\n\n".join(texts[start:start + 5]), at_sender)
+                await data_manager.save_pity_data(uid, pool_type, pity_data)
+                await data_manager.add_daily_count(uid, pool_type, actual_draws)
+                logger.warning(f"[模拟抽卡] 百连图片全部渲染失败，已回退文本结果并按实际 {actual_draws} 抽计次")
+                return
+            await bot.send("百连抽卡失败，未生成任何结果，本次未扣除抽卡次数", at_sender)
             return
+
+        # 保存保底数据和每日计数（按实际抽成功的组数计次）
+        await data_manager.save_pity_data(uid, pool_type, pity_data)
+        await data_manager.add_daily_count(uid, pool_type, actual_draws)
 
         # 根据配置决定发送方式
         use_merge = GachaSimConfig.get_config("GachaSimBailianMerge").data
@@ -853,10 +883,9 @@ async def draw_bailian_fullmatch(bot: Bot, ev: Event):
     """百连抽卡 - 不带空格的写法"""
     if not GachaSimConfig.get_config("GachaSimEnableBailian").data:
         return
-    # 从命令名中提取参数（ev.command 是完整匹配的命令）
-    cmd = ev.command or ev.raw_text.split()[0] if ev.raw_text else ""
-    # 去掉"抽卡百连"前缀得到参数
-    arg = cmd.replace("抽卡百连", "") if cmd else ""
+    # ev.command 是不带前缀的命令词；raw_text 回退时可能带前缀，统一截取“抽卡百连”之后的部分
+    cmd = ev.command or (ev.raw_text.split()[0] if ev.raw_text else "")
+    arg = cmd.split("抽卡百连", 1)[1] if "抽卡百连" in cmd else ""
     pool_type, pool_type_name = _parse_bailian_arg(arg)
     await _do_bailian(bot, ev, pool_type, pool_type_name)
 

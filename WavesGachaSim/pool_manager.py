@@ -1,5 +1,7 @@
 """鸣潮抽卡模拟器 - 卡池管理"""
+import os
 import json
+import uuid
 import asyncio
 from typing import Any, Dict, List, Union, Optional
 from pathlib import Path
@@ -81,8 +83,14 @@ class PoolManager:
                     "date": self._cache_date,
                     "pools": self._cached_limited_pools,
                 }
-                with open(POOL_CACHE_FILE, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                tmp_file = POOL_CACHE_FILE.with_name(f"{POOL_CACHE_FILE.name}.{uuid.uuid4().hex[:8]}.tmp")
+                try:
+                    with open(tmp_file, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, indent=2)
+                    os.replace(tmp_file, POOL_CACHE_FILE)
+                finally:
+                    if tmp_file.exists():
+                        tmp_file.unlink(missing_ok=True)
                 logger.info(
                     f"[模拟抽卡] 卡池数据已保存到 {POOL_CACHE_FILE}"
                 )
@@ -265,6 +273,10 @@ class PoolManager:
                     "pic": pic,
                 }
                 pools.append(pool_dict)
+
+        if not pools and self._cached_limited_pools:
+            logger.warning("[模拟抽卡] API 返回空卡池列表，保留本地已有缓存，不覆盖缓存日期")
+            return self._cached_limited_pools
 
         self._cached_limited_pools = pools
         self._cache_date = today

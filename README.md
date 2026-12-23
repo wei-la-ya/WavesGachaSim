@@ -3,7 +3,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Version-1.1.0-blue?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/License-GPL--3.0-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/Python-3.10+-orange?style=flat-square" alt="Python">
+  <img src="https://img.shields.io/badge/Python-3.11+-orange?style=flat-square" alt="Python">
 </p>
 
 > 基于 gsuid_core 框架的鸣潮（Wuthering Waves）模拟抽卡插件，原生支持图片渲染、保底机制、特征码系统！
@@ -41,6 +41,9 @@
 git clone https://github.com/wei-la-ya/WavesGachaSim.git
 ```
 
+卡池列表从 `https://wh.loping151.site` 获取，封面图来自库街区 CDN（`*.kurobbs.com`）。
+安装了 XutheringWavesUID 时，会只读使用其特征码绑定数据与立绘/元素/武器类型资源，并在开启 `GachaSimInjectHelp` 时把模拟抽卡帮助附加到其帮助图；未安装 XWUID 时抽卡和 `ww模拟抽卡帮助` 也可独立使用（右上角特征码回退为插件特征码，立绘缺失时显示名称占位）。
+
 ## ⚙️ 配置说明
 
 插件提供以下配置项（可在 Web 管理后台修改）：
@@ -48,11 +51,17 @@ git clone https://github.com/wei-la-ya/WavesGachaSim.git
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `GachaSimEnabled` | ✅ 开启 | 模拟抽卡总开关 |
-| `GachaSimDailyLimit` | 300 | 每日抽卡次数上限 |
-| `GachaSimMasterUnlimited` | ✅ 开启 | 主人无限抽取 |
-| `GachaSimTextFallback` | ✅ 开启 | 渲染失败时使用文本 |
-| `GachaSimPoolMode` | 跟随接口 | 卡池选择模式 |
-| `GachaSimUserSwitchAll` | ✅ 开启 | 用户可切换全部卡池 |
+| `GachaSimDailyLimit` | 300 | 每日抽卡次数上限（0 为无限制） |
+| `GachaSimMasterUnlimited` | ✅ 开启 | 主人（pm=0）无限抽取 |
+| `GachaSimEnableBailian` | ❌ 关闭 | 百连功能开关（开启会增加渲染压力，谨慎开启） |
+| `GachaSimBailianMerge` | ✅ 开启 | 百连结果使用合并转发发送（关闭则拼成一条多图消息） |
+| `GachaSimTextFallback` | ✅ 开启 | 渲染失败时使用文本回退 |
+| `GachaSimPoolMode` | 跟随接口 | 卡池选择模式（跟随接口 / 手动指定） |
+| `GachaSimManualPool1` | 空 | 手动指定模式下的卡池 1（填 UP 角色名，留空用当期 UP） |
+| `GachaSimManualPool2` | 空 | 手动指定模式下的卡池 2（留空不启用） |
+| `GachaSimManualPool3` | 空 | 手动指定模式下的卡池 3（留空不启用） |
+| `GachaSimUserSwitchAll` | ✅ 开启 | 用户可切换全部卡池（关闭则仅限配置范围内） |
+| `GachaSimInjectHelp` | ❌ 关闭 | 是否把模拟抽卡帮助附加到 XWUID 帮助图（需安装并启用 XWUID） |
 
 ## 📂 项目结构
 

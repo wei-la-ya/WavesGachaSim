@@ -290,18 +290,15 @@ class GachaSimSignature(BaseIDModel, table=True):
         code: str,
     ) -> None:
         """设置/更新用户特征码"""
-        stmt = select(cls).where(col(cls.user_id) == user_id)
+        stmt = (
+            update(cls)
+            .where(col(cls.user_id) == user_id)
+            .values(signature_code=code)
+        )
         result = await session.execute(stmt)
-        record = result.scalars().first()
+        updated = result.rowcount if isinstance(result, CursorResult) else 0
 
-        if record:
-            upd = (
-                update(cls)
-                .where(col(cls.user_id) == user_id)
-                .values(signature_code=code)
-            )
-            await session.execute(upd)
-        else:
+        if updated == 0:
             session.add(cls(user_id=user_id, signature_code=code))
 
     @classmethod

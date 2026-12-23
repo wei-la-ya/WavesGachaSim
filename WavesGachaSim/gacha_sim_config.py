@@ -35,7 +35,7 @@ GACHA_SIM_CONFIG_DEFAULT: Dict[str, GSC] = {
     ),
     "GachaSimMasterUnlimited": GsBoolConfig(
         title="主人无限抽取",
-        desc="开启后，主人（pm<=1）不受每日抽卡次数限制",
+        desc="开启后，主人（pm=0）不受每日抽卡次数限制",
         data=True,
     ),
     "GachaSimEnabled": GsBoolConfig(
