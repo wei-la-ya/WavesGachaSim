@@ -371,7 +371,7 @@ async def _do_draw(
         if not signature_code:
             signature_code = await data_manager.generate_signature(uid)
 
-        # 渲染图片结果（不显示保底信息，右下角优先显示 XWUID 当前特征码）
+        # 渲染图片结果（右下角优先显示 XWUID 当前特征码，右上角显示累计抽数与出金抽数）
         display_uid = await get_xwuid_current_uid(uid, ev.bot_id)
         img = await render_gacha_result(
             results,
@@ -379,6 +379,7 @@ async def _do_draw(
             signature_code=signature_code,
             draw_type=count,
             display_uid=display_uid,
+            pity_after=int(pity_data["current_count"]),
         )
 
         # 检查文本回退配置
@@ -759,7 +760,7 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str):
                     pool_manager.get_3star_weapons(),
                     count=SINGLE_COUNT,
                 )
-                all_results.append((i, results))
+                all_results.append((i, results, int(pity_data["current_count"])))
             except Exception as e:
                 logger.error(f"[模拟抽卡] 百连第{i + 1}次抽卡失败: {e}")
 
@@ -771,7 +772,7 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str):
         display_uid = await get_xwuid_current_uid(uid, ev.bot_id)
 
         # 并发渲染所有图片
-        async def render_one(idx: int, results: list) -> tuple:
+        async def render_one(idx: int, results: list, pity_after: int) -> tuple:
             try:
                 img_bytes = await render_gacha_result(
                     results,
@@ -779,13 +780,14 @@ async def _do_bailian(bot: Bot, ev: Event, pool_type: str, pool_type_name: str):
                     signature_code=signature_code,
                     draw_type=SINGLE_COUNT,
                     display_uid=display_uid,
+                    pity_after=pity_after,
                 )
                 return (idx, img_bytes)
             except Exception as e:
                 logger.error(f"[模拟抽卡] 百连第{idx + 1}次渲染失败: {e}")
                 return (idx, None)
 
-        render_tasks = [render_one(i, r) for i, r in all_results]
+        render_tasks = [render_one(i, r, p) for i, r, p in all_results]
         render_results = await asyncio.gather(*render_tasks, return_exceptions=True)
 
         # 收集成功的图片

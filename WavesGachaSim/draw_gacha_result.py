@@ -325,8 +325,15 @@ def _render_gacha_result_pil(
     signature_code: str,
     draw_type: int,
     display_uid: str,
+    pity_after: Optional[int] = None,
 ) -> Image.Image:
     """同步绘制抽卡结果图（在 Core 线程池执行），1920x1080 原生分辨率"""
+    five_pities = [
+        int(r["pity_count"])
+        for r in results
+        if int(r.get("star", 0)) == 5 and int(r.get("pity_count", 0)) > 0
+    ]
+
     items = []
     for r in results:
         star = int(r.get("star", 3))
@@ -400,10 +407,27 @@ def _render_gacha_result_pil(
 
     _draw_title_with_shadow(canvas, pool_name, 960, 20)
 
+    draw = ImageDraw.Draw(canvas)
+    if five_pities:
+        out_text = "出五星:第" + "抽、第".join(str(p) for p in five_pities) + "抽"
+        draw.text(
+            (1905, 24), out_text, font=core_font(22, 700), fill=(235, 198, 110),
+            stroke_width=1, stroke_fill=(0, 0, 0), anchor="rt",
+        )
+        if pity_after is not None:
+            draw.text(
+                (1905, 56), f"已抽{pity_after}抽", font=core_font(22, 700), fill=(211, 188, 142),
+                stroke_width=1, stroke_fill=(0, 0, 0), anchor="rt",
+            )
+    elif pity_after is not None:
+        draw.text(
+            (1905, 24), f"已抽{pity_after}抽", font=core_font(22, 700), fill=(211, 188, 142),
+            stroke_width=1, stroke_fill=(0, 0, 0), anchor="rt",
+        )
+
     code_value = display_uid or signature_code
     code_text = f"特征码: {code_value}" if code_value else ""
     if code_text:
-        draw = ImageDraw.Draw(canvas)
         draw.text(
             (1905, 1073), code_text, font=core_font(20, 700), fill=(255, 255, 255),
             stroke_width=1, stroke_fill=(0, 0, 0), anchor="rs",
@@ -418,6 +442,7 @@ async def render_gacha_result(
     signature_code: str = "",
     draw_type: int = 10,
     display_uid: str = "",
+    pity_after: Optional[int] = None,
 ) -> Optional[bytes]:
     """
     使用 PIL 渲染抽卡结果（在 Core 渲染线程池执行）
@@ -428,12 +453,15 @@ async def render_gacha_result(
         signature_code: 用户特征码（右下角默认显示）
         draw_type: 抽卡类型 (1=单抽, 10=十连)
         display_uid: 右下角优先显示的 XWUID 当前特征码（内部字段为 uid），为空则用插件特征码
+        pity_after: 本次抽取后距离上次出五星的累计抽数（含出金后溢出抽数）
 
     Returns:
         图片 bytes, 或 None (渲染失败)
     """
     try:
-        img = await _render_gacha_result_pil(results, pool_name, signature_code, draw_type, display_uid)
+        img = await _render_gacha_result_pil(
+            results, pool_name, signature_code, draw_type, display_uid, pity_after
+        )
         return await convert_img(img)
     except Exception as e:
         logger.error(f"[模拟抽卡] 抽卡结果 PIL 渲染失败: {e}")
