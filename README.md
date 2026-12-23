@@ -44,8 +44,8 @@
 git clone https://github.com/wei-la-ya/WavesGachaSim.git
 ```
 
-卡池列表从 `https://wh.loping151.site` 获取，封面图来自库街区 CDN（`*.kurobbs.com`）。
-安装了 XutheringWavesUID 时，会只读使用其特征码绑定数据与立绘/元素/武器类型资源；未安装 XWUID 时抽卡和 `ww模拟抽卡帮助` 也可独立使用（右下角特征码回退为插件特征码，立绘缺失时显示名称占位）。
+本插件**必装依赖 XutheringWavesUID**（已在 `pyproject.toml` 的 `[tool.gsuid] require_plugins` 中声明）：通过商店安装本插件或启动 Core 时，框架会自动补装 XWUID，并按依赖拓扑顺序先加载 XWUID 再加载本插件。
+卡池列表从 `https://wh.loping151.site` 获取，封面图来自库街区 CDN（`*.kurobbs.com`）。角色元素与武器类型通过 XWUID 公开的模型接口（`get_char_model` / `get_weapon_model`）实时查询，不直接读取 XWUID 的 `data/` 目录文件，也无需手动维护角色/武器映射表；立绘优先使用插件内置 `texture2d`，缺失时回退 XWUID 资源。
 
 版本与使用范围说明：
 - 开启 `GachaSimInjectHelp`（把模拟抽卡帮助附加到 XWUID 帮助图）需要包含 commit `d58516e5` 及以上的 gsuid_core 版本；未包含该接口的 Core 会自动跳过挂载，不影响其他功能。Web 修改该开关后需重载本插件生效。

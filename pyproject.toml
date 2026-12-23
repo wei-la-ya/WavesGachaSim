@@ -24,3 +24,8 @@ dependencies = [
     "httpx",
     "sqlmodel",
 ]
+
+[tool.gsuid]
+require_plugins = [
+    { id = "XutheringWavesUID", reason = "必装插件依赖：提供角色元素与武器类型模型查询、名称映射与立绘资源" },
+]

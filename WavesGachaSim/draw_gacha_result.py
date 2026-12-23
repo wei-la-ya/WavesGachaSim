@@ -1,7 +1,6 @@
 """鸣潮抽卡模拟器 - PIL 图片渲染（统一在 Core 线程池内执行）"""
 
 import os
-import json
 import uuid
 import asyncio
 import hashlib
@@ -17,7 +16,6 @@ from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageFilter
 
 from gsuid_core.pool import to_thread
 from gsuid_core.logger import logger
-from gsuid_core.data_store import get_res_path
 from gsuid_core.utils.fonts.fonts import core_font
 from gsuid_core.utils.image.convert import convert_img
 
@@ -28,18 +26,26 @@ try:
         char_name_to_char_id,
         weapon_name_to_weapon_id,
     )
+    from XutheringWavesUID.XutheringWavesUID.utils.ascension.char import get_char_model
+    from XutheringWavesUID.XutheringWavesUID.utils.ascension.weapon import (
+        get_weapon_id,
+        get_weapon_model,
+    )
     from XutheringWavesUID.XutheringWavesUID.utils.resource.RESOURCE_PATH import (
         AVATAR_PATH,
         WEAPON_PATH,
         ROLE_PILE_PATH,
     )
 except ImportError as e:
-    logger.warning(f"[模拟抽卡] XutheringWavesUID 资源路径导入失败，立绘查找范围将受限: {e}")
+    logger.warning(f"[模拟抽卡] XutheringWavesUID 接口导入失败，对应资源将降级: {e}")
     ROLE_PILE_PATH = None
     WEAPON_PATH = None
     AVATAR_PATH = None
     char_name_to_char_id = None
     weapon_name_to_weapon_id = None
+    get_char_model = None
+    get_weapon_model = None
+    get_weapon_id = None
 
 # 资源目录
 PLUGIN_DIR = Path(__file__).parent
@@ -48,10 +54,6 @@ TEXTURE_DIR = PLUGIN_DIR / "texture2d"
 WEAPON_TYPE_ICON_DIR = TEMPLATE_DIR / "assets" / "weapon_type"
 ELEMENT_TYPE_ICON_DIR = TEMPLATE_DIR / "assets" / "element_type"
 CARD_FRAMES_DIR = TEMPLATE_DIR / "assets" / "card_frames"
-
-
-# 武器子类型缓存
-_weapon_type_cache: Dict[str, int] = {}
 
 # 武器类型图标文件名映射
 _WEAPON_TYPE_ICON_FILES = {
@@ -73,95 +75,74 @@ _ATTRIBUTE_ID_TO_ELEMENT = {
 }
 
 
-def _load_weapon_types() -> Dict[str, int]:
-    """
-    加载武器子类型信息。
-    从 XutheringWavesUID 的 weapon detail JSON 文件中读取。
-    返回: {weapon_name: type} (type: 1=长刃, 2=迅刀, 3=佩枪, 4=臂铠, 5=音感仪)
-    """
-    global _weapon_type_cache
-    if _weapon_type_cache:
-        return _weapon_type_cache
-
-    try:
-        # 获取武器数据路径
-        xwuid_path = get_res_path() / "XutheringWavesUID" / "resource" / "map" / "detail_json" / "weapon"
-        if not xwuid_path.exists():
-            logger.warning("[模拟抽卡] 武器详情数据目录不存在")
-            return {}
-
-        # 遍历所有 JSON 文件
-        for json_file in xwuid_path.glob("*.json"):
-            try:
-                data = json.loads(json_file.read_text(encoding="utf-8"))
-                name = data.get("name", "")
-                wtype = data.get("type", 0)
-                if name and wtype:
-                    _weapon_type_cache[name] = wtype
-            except Exception:
-                continue
-
-        logger.debug(f"[模拟抽卡] 已加载 {len(_weapon_type_cache)} 个武器子类型信息")
-    except Exception as e:
-        logger.warning(f"[模拟抽卡] 加载武器子类型失败: {e}")
-
-    return _weapon_type_cache
-
-
-def _get_weapon_subtype(weapon_name: str) -> int:
-    """
-    根据武器名称获取子类型。
-    Args:
-        weapon_name: 武器名称
-    Returns:
-        0=未找到, 1=长刃, 2=迅刀, 3=佩枪, 4=臂铠, 5=音感仪
-    """
-    if not weapon_name:
+@lru_cache(maxsize=512)
+def _char_attr_by_id(char_id: str) -> int:
+    """按角色 ID 调 XWUID get_char_model 获取 attributeId（ID 对应属性固定不变，按 ID 缓存）"""
+    if not char_id or get_char_model is None:
         return 0
-
-    weapon_types = _load_weapon_types()
-    return weapon_types.get(weapon_name, 0)
-
-
-# 角色属性缓存 (char_name -> attributeId)
-_char_attr_cache: Dict[str, int] = {}
-
-
-def _load_char_attributes() -> Dict[str, int]:
-    """从 XWUID 的角色 detail JSON 加载 attributeId"""
-    global _char_attr_cache
-    if _char_attr_cache:
-        return _char_attr_cache
-
     try:
-        xwuid_path = get_res_path() / "XutheringWavesUID" / "resource" / "map" / "detail_json" / "char"
-        if not xwuid_path.exists():
-            logger.warning("[模拟抽卡] 角色详情数据目录不存在")
-            return {}
-
-        for json_file in xwuid_path.glob("*.json"):
-            try:
-                data = json.loads(json_file.read_text(encoding="utf-8"))
-                name = data.get("name", "")
-                attr_id = data.get("attributeId", 0)
-                if name and attr_id:
-                    _char_attr_cache[name] = attr_id
-            except Exception:
-                continue
-
-        logger.debug(f"[模拟抽卡] 已加载 {len(_char_attr_cache)} 个角色属性信息")
+        model = get_char_model(char_id)
     except Exception as e:
-        logger.warning(f"[模拟抽卡] 加载角色属性失败: {e}")
-
-    return _char_attr_cache
-
-
-def _get_char_element(char_name: str) -> int:
-    """获取角色的元素属性 attributeId (0=未找到, 1=冷凝...6=湮灭)"""
-    if not char_name:
+        logger.debug(f"[模拟抽卡] XWUID get_char_model({char_id}) 查询失败: {e}")
         return 0
-    char_attrs = _load_char_attributes()
-    return char_attrs.get(char_name, 0)
+    if model is None:
+        return 0
+    attr_id = int(model.attributeId)
+    return attr_id if attr_id in _ATTRIBUTE_ID_TO_ELEMENT else 0
+
+
+@lru_cache(maxsize=512)
+def _weapon_type_by_id(weapon_id: str) -> int:
+    """按武器 ID 调 XWUID get_weapon_model 获取 type（ID 对应武器类型固定不变，按 ID 缓存）"""
+    if not weapon_id or get_weapon_model is None:
+        return 0
+    try:
+        model = get_weapon_model(weapon_id)
+    except Exception as e:
+        logger.debug(f"[模拟抽卡] XWUID get_weapon_model({weapon_id}) 查询失败: {e}")
+        return 0
+    if model is None:
+        return 0
+    wtype = int(model.type)
+    return wtype if wtype in _WEAPON_TYPE_ICON_FILES else 0
+
+
+def _get_char_element(char_name: str, resource_id: str = "") -> int:
+    """获取角色元素 attributeId (0=未找到, 1=冷凝...6=湮灭)"""
+    if resource_id:
+        attr_id = _char_attr_by_id(resource_id)
+        if attr_id:
+            return attr_id
+    if char_name and char_name_to_char_id is not None:
+        try:
+            cid = char_name_to_char_id(char_name)
+        except Exception as e:
+            logger.debug(f"[模拟抽卡] char_name_to_char_id({char_name}) 失败: {e}")
+            return 0
+        if cid:
+            return _char_attr_by_id(str(cid))
+    return 0
+
+
+def _get_weapon_subtype(weapon_name: str, resource_id: str = "") -> int:
+    """获取武器类型编号 (0=未找到, 1=长刃, 2=迅刀, 3=佩枪, 4=臂铠, 5=音感仪)"""
+    if resource_id:
+        wtype = _weapon_type_by_id(resource_id)
+        if wtype:
+            return wtype
+    if weapon_name:
+        wid: Optional[str] = None
+        try:
+            if weapon_name_to_weapon_id is not None:
+                wid = weapon_name_to_weapon_id(weapon_name)
+            if not wid and get_weapon_id is not None:
+                wid = get_weapon_id(weapon_name, loose=True)
+        except Exception as e:
+            logger.debug(f"[模拟抽卡] 武器名称转 ID({weapon_name}) 失败: {e}")
+            return 0
+        if wid:
+            return _weapon_type_by_id(str(wid))
+    return 0
 
 
 def _find_asset_file(directory: Path, stem: str) -> Optional[Path]:
@@ -272,6 +253,11 @@ def _find_image_file(name: str, item_type: str, resource_id: str = "") -> Option
     elif item_type == "weapon":
         if not rid and weapon_name_to_weapon_id:
             rid = weapon_name_to_weapon_id(name) or ""
+        if not rid and get_weapon_id is not None:
+            try:
+                rid = get_weapon_id(name, loose=True) or ""
+            except Exception:
+                rid = ""
         if rid:
             fp = _find_asset_file(TEXTURE_DIR, rid)
             if fp is not None:
@@ -341,7 +327,8 @@ def _render_gacha_result_pil(
         star = int(r.get("star", 3))
         name = str(r.get("name", ""))
         item_type = str(r.get("type", "character"))
-        icon_id = _get_weapon_subtype(name) if item_type == "weapon" else _get_char_element(name)
+        rid_str = str(r.get("resource_id", "") or "")
+        icon_id = _get_weapon_subtype(name, rid_str) if item_type == "weapon" else _get_char_element(name, rid_str)
         icon_layer = (
             _result_icon_layer("weapon" if item_type == "weapon" else "character", icon_id) if icon_id else None
         )
