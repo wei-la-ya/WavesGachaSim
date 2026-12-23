@@ -76,7 +76,7 @@ GACHA_SIM_CONFIG_DEFAULT: Dict[str, GSC] = {
     ),
     "GachaSimInjectHelp": GsBoolConfig(
         title="是否强兼xw",
-        desc="开启后在ww帮助内插入抽卡帮助（需安装XutheringWavesUID插件，开启与关闭需重启才可生效）",
+        desc="开启后将模拟抽卡帮助附加到 XutheringWavesUID 帮助图（开关即时生效，需安装并启用 XutheringWavesUID）",
         data=False,
     ),
 }

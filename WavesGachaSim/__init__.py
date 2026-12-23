@@ -2,10 +2,11 @@
 import sys
 import json
 import asyncio
+import inspect
 import weakref
 import importlib.util
 from types import ModuleType
-from typing import Any, Dict, Callable, Optional
+from typing import Any, Dict, List, Optional
 from pathlib import Path
 
 from gsuid_core.sv import Plugins
@@ -15,6 +16,7 @@ Plugins(name="WavesGachaSim", force_prefix=["ww"], allow_empty_prefix=False)
 
 from gsuid_core.sv import SV, get_plugin_available_prefix  # noqa: E402
 from gsuid_core.bot import Bot  # noqa: E402
+from gsuid_core.help import draw_new_plugin_help as _core_help_render  # noqa: E402
 from gsuid_core.logger import logger  # noqa: E402
 from gsuid_core.models import Event  # noqa: E402
 from gsuid_core.segment import MessageSegment  # noqa: E402
@@ -858,39 +860,45 @@ async def draw_bailian_fullmatch(bot: Bot, ev: Event):
 
 
 # ==================== 挂载模拟抽卡帮助到 XWUID 帮助 ====================
-_XWUID_HELP_MODULE_NAMES = (
-    "plugins.XutheringWavesUID.XutheringWavesUID.wutheringwaves_help.get_help",
-    "XutheringWavesUID.XutheringWavesUID.wutheringwaves_help.get_help",
-)
-_XWUID_ORIG_ATTR = "_wgs_orig_get_help_data"
+# 挂在 Core 的 get_new_help 函数边界（只拦截 plugin_name == "XutheringWavesUID"）：
+# Core 模块不会被插件热重载卸载；XWUID 单独热重载 import get_new_help 时也会拿到本包装；
+# 包装内每次动态读取 GachaSimInjectHelp 开关，开关切换无需重启即时生效。
+_CORE_HOOK_MARK = "_wgs_core_get_new_help_orig"
+_LEGACY_XW_MARK = "_wgs_orig_get_help_data"
 
 
-def _get_xwuid_help_module() -> Optional[ModuleType]:
-    for name in _XWUID_HELP_MODULE_NAMES:
-        mod = sys.modules.get(name)
-        if mod is not None:
-            return mod
-    return None
+async def _invoke_any(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    res: Any = fn(*args, **kwargs)
+    if inspect.isawaitable(res):
+        return await res
+    return res
 
 
-def _wrap_help_fn(fn: Callable[..., Any]) -> Callable[[], Dict[str, Any]]:
-    def _call() -> Dict[str, Any]:
-        res: Any = fn()
-        out: Dict[str, Any] = {}
-        if isinstance(res, dict):
-            for k, v in res.items():
-                if isinstance(k, str):
-                    out[k] = v
-        return out
-    return _call
+def _fn_dict(fn: Any) -> Dict[str, Any]:
+    return fn.__dict__
+
+
+def _copy_str_dict(obj: Any) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                out[k] = v
+    return out
 
 
 def _is_our_wrapper(fn: Any) -> bool:
-    return callable(fn) and bool(vars(fn).get("_wgs_wrapper", False))
+    return callable(fn) and bool(_fn_dict(fn).get("_wgs_wrapper", False))
 
 
-def _load_raw_from_file(mod: ModuleType) -> Optional[Callable[..., Any]]:
-    """从模块源文件在独立命名空间读取未包装原函数（不修改 sys.modules 与目标模块）"""
+def _get_xwuid_help_modules() -> List[ModuleType]:
+    return [
+        mod for name, mod in list(sys.modules.items())
+        if name.endswith(".wutheringwaves_help.get_help") and isinstance(mod, ModuleType)
+    ]
+
+
+def _load_clean_fn_from_file(mod: ModuleType, attr: str) -> Any:
     if mod.__file__ is None:
         return None
     spec = importlib.util.spec_from_file_location(mod.__name__, mod.__file__)
@@ -898,97 +906,122 @@ def _load_raw_from_file(mod: ModuleType) -> Optional[Callable[..., Any]]:
         return None
     tmp_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tmp_mod)
-    fn = vars(tmp_mod).get("get_help_data")
-    return fn if callable(fn) else None
+    return tmp_mod.__dict__.get(attr)
 
 
-def _resolve_raw_get_help_data(mod: ModuleType) -> Optional[Callable[..., Any]]:
-    """返回未包装原始函数：优先缓存的原始引用，其次当前未被包装的模块函数，最后从源文件读取"""
-    ns = vars(mod)
-    raw = ns.get(_XWUID_ORIG_ATTR)
-    if callable(raw):
-        return raw
-    cur_fn = ns.get("get_help_data")
-    if callable(cur_fn) and not _is_our_wrapper(cur_fn) and cur_fn.__name__ != "wrapped_get_help_data":
-        return cur_fn
-    return _load_raw_from_file(mod)
+def _restore_legacy_xwuid_patch(xw_mod: ModuleType) -> None:
+    """仅当存在旧版本直接补丁痕迹时，清理并还原 XWUID 模块的 get_help_data / plugin_help"""
+    xw_ns = xw_mod.__dict__
+    orig = xw_ns.get(_LEGACY_XW_MARK)
+    cur_fn = xw_ns.get("get_help_data")
+    has_legacy_mark = _LEGACY_XW_MARK in xw_ns
+    is_legacy_wrapper = callable(cur_fn) and cur_fn.__name__ == "wrapped_get_help_data"
+    if not has_legacy_mark and not is_legacy_wrapper:
+        return
+
+    xw_ns.pop(_LEGACY_XW_MARK, None)
+    clean_orig = orig if (callable(orig) and not _is_our_wrapper(orig) and orig.__name__ == "get_help_data") else None
+    if clean_orig is None and (is_legacy_wrapper or callable(orig)):
+        clean_orig = _load_clean_fn_from_file(xw_mod, "get_help_data")
+    if callable(clean_orig):
+        xw_ns["get_help_data"] = clean_orig
+        xw_ns["plugin_help"] = clean_orig()
+    else:
+        plugin_help = xw_ns.get("plugin_help")
+        if isinstance(plugin_help, dict):
+            plugin_help.pop("模拟抽卡", None)
 
 
 def _unhook_xwuid_help() -> None:
-    """还原 XWUID 原始 get_help_data 与 plugin_help（幂等，恢复后再移除缓存键）"""
-    mod = _get_xwuid_help_module()
-    if mod is None:
-        return
-    ns = vars(mod)
-    raw = _resolve_raw_get_help_data(mod)
-    if callable(raw):
-        ns["get_help_data"] = raw
-        ns["plugin_help"] = raw()
-    else:
-        plugin_help = ns.get("plugin_help")
-        if isinstance(plugin_help, dict):
-            plugin_help.pop("模拟抽卡", None)
-    ns.pop(_XWUID_ORIG_ATTR, None)
+    """完整还原 Core get_new_help 与 XWUID 绑定引用（幂等）"""
+    core_ns = _core_help_render.__dict__
+    orig_core = core_ns.get(_CORE_HOOK_MARK)
+    if callable(orig_core) and not _is_our_wrapper(orig_core):
+        core_ns["get_new_help"] = orig_core
+
+    for xw_mod in _get_xwuid_help_modules():
+        _restore_legacy_xwuid_patch(xw_mod)
+        xw_ns = xw_mod.__dict__
+        if _is_our_wrapper(xw_ns.get("get_new_help")) and callable(orig_core):
+            xw_ns["get_new_help"] = orig_core
+
+    core_ns.pop(_CORE_HOOK_MARK, None)
 
 
-def _apply_xwuid_help_hook() -> None:
-    """按 GachaSimInjectHelp 开关把模拟抽卡帮助挂载到 XWUID 帮助（先还原再挂，绝不叠加）"""
-    _unhook_xwuid_help()
-    if not GachaSimConfig.get_config("GachaSimInjectHelp").data:
-        return
-
-    mod = _get_xwuid_help_module()
-    if mod is None:
-        logger.warning("[模拟抽卡] 未找到 XWUID 帮助模块，本次未挂载模拟抽卡帮助")
-        return
-
-    raw_orig = _resolve_raw_get_help_data(mod)
-    if not callable(raw_orig):
-        logger.warning("[模拟抽卡] 获取 XWUID 原始 get_help_data 失败，本次未挂载")
-        return
-    orig_fn = _wrap_help_fn(raw_orig)
-
+def _load_gacha_help_group() -> Optional[Dict[str, Any]]:
+    help_json_path = Path(__file__).parent / "gacha_help" / "help.json"
     try:
-        help_json_path = Path(__file__).parent / "gacha_help" / "help.json"
         gacha_data = json.loads(help_json_path.read_text(encoding="utf-8"))
-        wavesgacha_items = (
+        items = (
             gacha_data["限定抽卡"]["data"]
             + gacha_data["常驻抽卡"]["data"]
             + gacha_data["卡池管理"]["data"]
         )
     except (OSError, ValueError, KeyError) as e:
-        logger.warning(f"[模拟抽卡] 读取模拟抽卡 help.json 失败，未挂载: {e}")
+        logger.warning(f"[模拟抽卡] 读取模拟抽卡 help.json 失败: {e}")
+        return None
+    if not items:
+        return None
+    return {"desc": "鸣潮模拟抽卡 — 试试你的运气吧！", "data": items}
+
+
+def _apply_xwuid_help_hook() -> None:
+    """挂载 Core get_new_help 包装（先还原再挂，幂等不叠加）；开关关闭时保持干净原函数"""
+    _unhook_xwuid_help()
+    if not GachaSimConfig.get_config("GachaSimInjectHelp").data:
         return
 
-    if not wavesgacha_items:
+    core_ns = _core_help_render.__dict__
+    orig_core = core_ns.get("get_new_help")
+    if not callable(orig_core) or _is_our_wrapper(orig_core):
+        logger.warning("[模拟抽卡] 获取 Core get_new_help 原函数失败，未挂载")
         return
 
-    extra_group = {
-        "desc": "鸣潮模拟抽卡 — 试试你的运气吧！",
-        "data": wavesgacha_items,
-    }
+    async def _wrapped_get_new_help(*args: Any, **kwargs: Any) -> Any:
+        # 每次调用动态读取开关；只改发给 XWUID 帮助的 plugin_help 副本，不动 XWUID 模块自身数据
+        if not GachaSimConfig.get_config("GachaSimInjectHelp").data:
+            return await _invoke_any(orig_core, *args, **kwargs)
+        is_xw = kwargs.get("plugin_name") == "XutheringWavesUID" or (len(args) > 0 and args[0] == "XutheringWavesUID")
+        if not is_xw:
+            return await _invoke_any(orig_core, *args, **kwargs)
+        group = _load_gacha_help_group()
+        if group is None:
+            return await _invoke_any(orig_core, *args, **kwargs)
 
-    def _wrapped_get_help_data() -> Dict[str, Any]:
-        # 直接调用闭包内的原始函数，绝不回查模块属性，避免自递归与多层嵌套
-        data = dict(orig_fn())
-        data["模拟抽卡"] = extra_group
-        return data
+        new_args: List[Any] = list(args)
+        new_kwargs: Dict[str, Any] = dict(kwargs)
+        has_kw_ph = "plugin_help" in new_kwargs
+        ph = new_kwargs["plugin_help"] if has_kw_ph else (new_args[3] if len(new_args) > 3 else None)
+        if isinstance(ph, dict):
+            merged: Dict[str, Any] = _copy_str_dict(ph)
+            merged["模拟抽卡"] = group
+            if has_kw_ph or len(new_args) <= 3:
+                new_kwargs["plugin_help"] = merged
+            else:
+                new_args[3] = merged
+        return await _invoke_any(orig_core, *new_args, **new_kwargs)
 
-    vars(_wrapped_get_help_data)["_wgs_wrapper"] = True
-    ns = vars(mod)
-    ns[_XWUID_ORIG_ATTR] = raw_orig
-    ns["get_help_data"] = _wrapped_get_help_data
-    ns["plugin_help"] = _wrapped_get_help_data()
+    _fn_dict(_wrapped_get_new_help)["_wgs_wrapper"] = True
+    core_ns["get_new_help"] = _wrapped_get_new_help
+    core_ns[_CORE_HOOK_MARK] = orig_core
+
+    # 更新已经 import 完成（已绑定旧引用）的 XWUID 帮助模块里的 get_new_help 引用
+    for xw_mod in _get_xwuid_help_modules():
+        xw_ns = xw_mod.__dict__
+        cur = xw_ns.get("get_new_help")
+        if cur is orig_core or _is_our_wrapper(cur):
+            xw_ns["get_new_help"] = _wrapped_get_new_help
+
     logger.info("[模拟抽卡] 已将模拟抽卡帮助附加到 XutheringWavesUID 帮助")
 
 
 @on_core_start
 async def _on_start_xwuid_help_hook() -> None:
-    """Core 启动或插件热重载时按开关挂载（此时全部插件已导入）"""
+    """Core 启动或插件热重载时挂载（此时全部插件已导入）"""
     _apply_xwuid_help_hook()
 
 
 @on_core_shutdown
 async def _on_shutdown_xwuid_help_hook() -> None:
-    """Core 停机或插件热重载卸载时还原 XWUID 帮助"""
+    """Core 停机或插件热重载卸载时完整还原"""
     _unhook_xwuid_help()
