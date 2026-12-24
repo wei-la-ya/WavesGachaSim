@@ -8,6 +8,7 @@ from io import BytesIO
 from typing import Dict, List, Optional
 from pathlib import Path
 from functools import lru_cache
+from collections import OrderedDict
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -18,6 +19,7 @@ from gsuid_core.pool import to_thread
 from gsuid_core.logger import logger
 from gsuid_core.utils.fonts.fonts import core_font
 from gsuid_core.utils.image.convert import convert_img
+from gsuid_core.utils.plugins_config.gs_config import pic_gen_config
 
 from .pool_types import DrawItem, GachaPool
 from .xwuid_bridge import (
@@ -682,25 +684,54 @@ async def _prepare_pool_cover_files(pic_urls: List[str]) -> Dict[str, Path]:
     return found
 
 
+def _set_current_cover_urls(pic_urls: List[str]) -> None:
+    """登记当期卡池封面 URL 集合并清掉内存中不属于当期的缩放缩略图"""
+    global _current_cover_urls
+    _current_cover_urls = frozenset(u for u in dict.fromkeys(pic_urls) if u)
+    for u in list(_cover_thumb_mem.keys()):
+        if u not in _current_cover_urls:
+            _cover_thumb_mem.pop(u, None)
+
+
 async def prefetch_pool_covers(pic_urls: List[str]) -> None:
-    """预拉封面为 webp：只补本地缺失的项，完成后清理旧格式与超量缓存"""
+    """预拉当期封面为 webp、预热当期内存缩略图，并清理旧格式与超量缓存"""
     from .pool_manager import POOL_PIC_CACHE_DIR
+
+    current_urls: List[str] = []
+    for u in dict.fromkeys(u for u in pic_urls if u):
+        if _is_allowed_cover_url(u):
+            current_urls.append(u)
+    _set_current_cover_urls(current_urls)
 
     missing_urls: List[str] = []
     keep_paths: set[str] = set()
-    for url in dict.fromkeys(u for u in pic_urls if u and _is_allowed_cover_url(u)):
+    for url in current_urls:
         cached = _cover_webp_path(url, POOL_PIC_CACHE_DIR)
-        if cached.exists():
-            keep_paths.add(str(cached))
-        else:
+        keep_paths.add(str(cached))
+        if not cached.exists():
             missing_urls.append(url)
-            keep_paths.add(str(cached))
 
     if missing_urls:
         results = await asyncio.gather(*(_ensure_cover_cached(u) for u in missing_urls))
         done_count = sum(1 for p in results if p is not None)
         logger.info(f"[模拟抽卡] 封面预缓存完成: {done_count}/{len(missing_urls)} 张转为 webp 缓存")
         await _cleanup_pool_pic_cache(keep_paths, POOL_PIC_CACHE_DIR)
+
+    # 预热带进当期内存缩略图，后续选池直接贴图；已就绪时零线程池往返
+    pending: List[tuple[str, str]] = []
+    for url in current_urls:
+        fp = _cover_webp_path(url, POOL_PIC_CACHE_DIR)
+        if not fp.exists():
+            continue
+        entry = _cover_thumb_mem.get(url)
+        try:
+            mt = fp.stat().st_mtime_ns
+        except OSError:
+            continue
+        if entry is None or entry[0] != mt:
+            pending.append((url, str(fp)))
+    if pending:
+        await _warm_current_cover_thumbs(pending)
 
 
 def _ellipsis_text(text: str, font: ImageFont.FreeTypeFont, max_width: float) -> str:
@@ -762,11 +793,14 @@ def _make_cover_placeholder(w: int, h: int, label: str) -> Image.Image:
     return cover
 
 
-@lru_cache(maxsize=64)
-def _cover_thumb_cached(fp_str: str, mtime_ns: int) -> Optional[Image.Image]:
-    """按路径+mtime 缓存缩放后的封面小图（封面 webp 被更新替换时自动失效）"""
+_COVER_THUMB_MEM_MAX = 32
+_current_cover_urls: frozenset[str] = frozenset()
+_cover_thumb_mem: OrderedDict[str, tuple[int, Image.Image]] = OrderedDict()
+
+
+def _fit_cover_thumb(fp: Path) -> Optional[Image.Image]:
     try:
-        with Image.open(fp_str) as im:
+        with Image.open(fp) as im:
             return ImageOps.fit(
                 im.convert("RGB"),
                 (_PS_COVER_W, _PS_COVER_H),
@@ -777,14 +811,51 @@ def _cover_thumb_cached(fp_str: str, mtime_ns: int) -> Optional[Image.Image]:
         return None
 
 
+def _store_current_thumb(url: str, mtime_ns: int, thumb: Image.Image) -> None:
+    _cover_thumb_mem[url] = (mtime_ns, thumb)
+    _cover_thumb_mem.move_to_end(url)
+    while len(_cover_thumb_mem) > _COVER_THUMB_MEM_MAX:
+        _cover_thumb_mem.popitem(last=False)
+
+
+@to_thread
+def _warm_current_cover_thumbs(items: List[tuple[str, str]]) -> None:
+    """在 Core 线程池内预热当期封面缩放小图到内存（只写当期 URL）"""
+    for url, fp_str in items:
+        if url not in _current_cover_urls:
+            continue
+        fp = Path(fp_str)
+        try:
+            mtime_ns = fp.stat().st_mtime_ns
+        except OSError:
+            continue
+        existing = _cover_thumb_mem.get(url)
+        if existing is not None and existing[0] == mtime_ns:
+            continue
+        thumb = _fit_cover_thumb(fp)
+        if thumb is not None:
+            _store_current_thumb(url, mtime_ns, thumb)
+
+
 def _load_pool_cover(pic: str, cover_files: Dict[str, Path], label: str) -> Image.Image:
     fp = cover_files.get(pic)
     if fp is not None and fp.exists():
         try:
             mtime_ns = fp.stat().st_mtime_ns
-            thumb = _cover_thumb_cached(str(fp), mtime_ns)
-            if thumb is not None:
-                return thumb
+            # 只有当期卡池封面才读写内存缩略图缓存，非当期即画即用不驻留内存
+            if pic in _current_cover_urls:
+                entry = _cover_thumb_mem.get(pic)
+                if entry is not None and entry[0] == mtime_ns:
+                    _cover_thumb_mem.move_to_end(pic)
+                    return entry[1]
+                thumb = _fit_cover_thumb(fp)
+                if thumb is not None:
+                    _store_current_thumb(pic, mtime_ns, thumb)
+                    return thumb
+            else:
+                thumb = _fit_cover_thumb(fp)
+                if thumb is not None:
+                    return thumb
         except OSError:
             pass
         logger.warning(f"[模拟抽卡] 封面读取失败，等待下次更新重拉 {fp}")
@@ -796,17 +867,25 @@ def _load_pool_cover(pic: str, cover_files: Dict[str, Path], label: str) -> Imag
 
 
 @lru_cache(maxsize=2)
-def _card_shadow_template(selected: bool) -> Image.Image:
+def _card_frame_template(selected: bool) -> Image.Image:
+    """卡片阴影+白底框完整模板（仅 selected 两种各缓存一份）"""
     cw, ch, radius = _PS_CARD_W, _PS_CARD_H, 16
     shadow_pad = 24
-    shadow_tile = Image.new("RGBA", (cw + shadow_pad * 2, ch + shadow_pad * 2), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shadow_tile)
+    tile = Image.new("RGBA", (cw + shadow_pad * 2, ch + shadow_pad * 2), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(tile)
     sd.rounded_rectangle(
         (shadow_pad, shadow_pad + 4, shadow_pad + cw, shadow_pad + ch + 4),
         radius=radius,
         fill=(128, 96, 48, 46 if selected else 28),
     )
-    return shadow_tile.filter(ImageFilter.GaussianBlur(9))
+    blurred = tile.filter(ImageFilter.GaussianBlur(9))
+
+    body = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    ImageDraw.Draw(body).rounded_rectangle((0, 0, cw - 1, ch - 1), radius=radius, fill=_PS_CARD_BG)
+    out = Image.new("RGBA", blurred.size, (0, 0, 0, 0))
+    out.alpha_composite(blurred)
+    out.alpha_composite(body, (shadow_pad, shadow_pad))
+    return out
 
 
 def _draw_pool_card(
@@ -821,18 +900,13 @@ def _draw_pool_card(
     radius = 16
     shadow_pad = 24
 
-    canvas.alpha_composite(_card_shadow_template(selected), (x - shadow_pad, y - shadow_pad))
+    canvas.alpha_composite(_card_frame_template(selected), (x - shadow_pad, y - shadow_pad))
+    canvas.paste(cover.convert("RGBA"), (x + 2, y + 2), _top_rounded_mask(_PS_COVER_W, _PS_COVER_H, radius - 2))
 
-    card_img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-    cd = ImageDraw.Draw(card_img)
-    cd.rounded_rectangle((0, 0, cw - 1, ch - 1), radius=radius, fill=_PS_CARD_BG)
-    card_img.paste(cover.convert("RGBA"), (2, 2), _top_rounded_mask(_PS_COVER_W, _PS_COVER_H, radius - 2))
-
-    # 编号角标
     badge_text = str(card.index)
     badge_font = core_font(20, 700)
     badge_w = max(42, round(badge_font.getlength(badge_text)) + 22)
-    overlay = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    overlay = Image.new("RGBA", (cw, 70), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
     od.rounded_rectangle((14, 14, 14 + badge_w, 48), radius=8, fill=(32, 27, 21, 205))
     od.text((14 + badge_w / 2, 31), badge_text, font=badge_font, fill=(248, 240, 222), anchor="mm")
@@ -844,26 +918,26 @@ def _draw_pool_card(
         od.rounded_rectangle((cw - 14 - sel_w, 14, cw - 14, 48), radius=17, fill=(*_PS_GOLD, 255))
         od.text((cw - 14 - sel_w / 2, 31), sel_text, font=sel_font, fill=(255, 253, 248), anchor="mm")
 
-    card_img.alpha_composite(overlay)
+    canvas.alpha_composite(overlay, (x, y))
 
-    cd = ImageDraw.Draw(card_img)
+    cd = ImageDraw.Draw(canvas)
     border_w = 3 if selected else 2
     cd.rounded_rectangle(
-        (0, 0, cw - 1, ch - 1),
+        (x, y, x + cw - 1, y + ch - 1),
         radius=radius,
         outline=_PS_GOLD if selected else _PS_BORDER,
         width=border_w,
     )
 
     pad_x = 20
-    name_y = _PS_COVER_H + 38
-    up_y = _PS_COVER_H + 84
-    time_y = _PS_COVER_H + 126
+    name_y = y + _PS_COVER_H + 38
+    up_y = y + _PS_COVER_H + 84
+    time_y = y + _PS_COVER_H + 126
     max_text_w = cw - pad_x * 2
 
     name_font = core_font(25, 630)
     cd.text(
-        (pad_x, name_y),
+        (x + pad_x, name_y),
         _ellipsis_text(card.name, name_font, max_text_w),
         font=name_font,
         fill=_PS_INK,
@@ -875,13 +949,13 @@ def _draw_pool_card(
         pill_w = 42
         pill_h = 26
         cd.rounded_rectangle(
-            (pad_x, up_y - pill_h / 2, pad_x + pill_w, up_y + pill_h / 2),
+            (x + pad_x, up_y - pill_h / 2, x + pad_x + pill_w, up_y + pill_h / 2),
             radius=6,
             fill=(243, 231, 205),
         )
-        cd.text((pad_x + pill_w / 2, up_y), "UP", font=pill_font, fill=_PS_GOLD_DEEP, anchor="mm")
+        cd.text((x + pad_x + pill_w / 2, up_y), "UP", font=pill_font, fill=_PS_GOLD_DEEP, anchor="mm")
         up_font = core_font(20, 500)
-        up_x = pad_x + pill_w + 10
+        up_x = x + pad_x + pill_w + 10
         cd.text(
             (up_x, up_y),
             _ellipsis_text(card.up5_names, up_font, max_text_w - pill_w - 10),
@@ -890,7 +964,7 @@ def _draw_pool_card(
             anchor="lm",
         )
 
-    clock_x = pad_x + 9
+    clock_x = x + pad_x + 9
     clock_color = (166, 150, 122)
     cd.ellipse((clock_x - 8, time_y - 8, clock_x + 8, time_y + 8), outline=clock_color, width=2)
     cd.line((clock_x, time_y, clock_x, time_y - 4), fill=clock_color, width=2)
@@ -903,8 +977,6 @@ def _draw_pool_card(
             fill=_PS_MUTED,
             anchor="lm",
         )
-
-    canvas.alpha_composite(card_img, (x, y))
 
 
 def _draw_section_header(
@@ -947,7 +1019,7 @@ def _render_pool_select_pil(
     selected_weapon_id: str,
     prefix: str,
     cover_files: Dict[str, Path],
-) -> Image.Image:
+) -> bytes:
     header_h = 178
     section_top_pad = 26
     section_head_to_grid = 58
@@ -1031,7 +1103,11 @@ def _render_pool_select_pil(
     footer_text = f"也可按名称切换，例如发送「{sample_cmd}」" if sample_cmd else f"发送「{prefix}切换卡池」查看可选卡池"
     draw.text((_PS_W / 2, footer_line_y + 38), footer_text, font=core_font(20, 400), fill=_PS_SUB, anchor="mm")
 
-    return canvas.convert("RGB")
+    quality_raw = pic_gen_config.get_config("PicQuality").data
+    quality = quality_raw if isinstance(quality_raw, int) else 85
+    buf = BytesIO()
+    canvas.convert("RGB").save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
 
 
 async def render_pool_select(
@@ -1057,11 +1133,15 @@ async def render_pool_select(
         图片 bytes, 或 None (渲染失败)
     """
     try:
+        pic_urls = [u for u in (p.get("pic", "") for p in char_pools + weapon_pools) if u]
+        if not _current_cover_urls:
+            _set_current_cover_urls(pic_urls)
         char_cards = _build_pool_select_cards(char_pools, start_index)
         # 武器池选择逻辑从 1 开始索引，编号必须独立从 1 起
         weapon_cards = _build_pool_select_cards(weapon_pools, 1)
-        cover_files = await _prepare_pool_cover_files([c.pic for c in char_cards + weapon_cards if c.pic])
-        img = await _render_pool_select_pil(
+        cover_files = await _prepare_pool_cover_files(pic_urls)
+        # 绘制与 JPEG 编码在同一个 @to_thread worker 内完成，只进一次 Core 线程池
+        return await _render_pool_select_pil(
             char_cards,
             weapon_cards,
             selected_char_id,
@@ -1069,7 +1149,6 @@ async def render_pool_select(
             prefix.strip() or "ww",
             cover_files,
         )
-        return await convert_img(img)
     except Exception as e:
         logger.error(f"[模拟抽卡] 卡池选择 PIL 渲染失败: {e}")
         return None

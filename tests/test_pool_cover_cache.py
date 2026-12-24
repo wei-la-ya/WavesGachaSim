@@ -79,9 +79,11 @@ def isolated_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     cache_dir = tmp_path / "pool_pics"
     cache_dir.mkdir()
     monkeypatch.setattr(pm_mod, "POOL_PIC_CACHE_DIR", cache_dir)
-    dr_mod._cover_thumb_cached.cache_clear()
+    dr_mod._cover_thumb_mem.clear()
+    dr_mod._set_current_cover_urls([])
     yield cache_dir
-    dr_mod._cover_thumb_cached.cache_clear()
+    dr_mod._cover_thumb_mem.clear()
+    dr_mod._set_current_cover_urls([])
     assert not dr_mod._inflight_covers, "测试结束不应残留未完成的封面任务"
 
 
@@ -277,9 +279,43 @@ async def test_render_pool_select_uses_webp_and_caches_scaled_thumbs(isolated_ca
         )
         _webp_file(_webp_path(isolated_cache, u))
 
-    dr_mod._cover_thumb_cached.cache_clear()
-    r1 = await dr_mod.render_pool_select(char_pools, [])
-    r2 = await dr_mod.render_pool_select(char_pools, [])
-    assert r1 and r2 and isinstance(r1, bytes)
-    info = dr_mod._cover_thumb_cached.cache_info()
-    assert info.hits >= 5, f"第二次渲染应命中封面缩放缓存，实际 {info}"
+    dr_mod._cover_thumb_mem.clear()
+    # 预拉当期封面应同时预热好当期内存缩略图
+    await dr_mod.prefetch_pool_covers(urls)
+    assert set(dr_mod._cover_thumb_mem.keys()) == set(urls), "内存缩略图缓存应只包含当期卡池封面"
+
+    import gsuid_core.pool as pool_mod
+
+    loop = asyncio.get_running_loop()
+    orig_exec = loop.run_in_executor
+    pool_calls: list[Any] = []
+
+    def spy_exec(executor, func, *args):
+        if executor is pool_mod._executor:
+            pool_calls.append(func)
+        return orig_exec(executor, func, *args)
+
+    loop.run_in_executor = spy_exec  # type: ignore[method-assign]
+    try:
+        r1 = await dr_mod.render_pool_select(char_pools, [])
+    finally:
+        loop.run_in_executor = orig_exec  # type: ignore[method-assign]
+
+    assert r1 and isinstance(r1, bytes)
+    with Image.open(BytesIO(r1)) as im:
+        assert im.format == "JPEG"
+    assert len(pool_calls) == 1, f"缓存命中时选池应只进一次 Core 线程池，实际 {len(pool_calls)} 次"
+
+    # 非当期封面读取不写入当期内存缓存
+    other_url = "https://prod-alicdn-community.kurobbs.com/not_current.jpg"
+    other_fp = _webp_path(isolated_cache, other_url)
+    _webp_file(other_fp, (10, 20, 30))
+    t1 = dr_mod._load_pool_cover(other_url, {other_url: other_fp}, "非当期")
+    t2 = dr_mod._load_pool_cover(other_url, {other_url: other_fp}, "非当期")
+    assert t1 is not t2, "非当期封面不应驻留内存缓存对象"
+    assert other_url not in dr_mod._cover_thumb_mem
+
+    # 卡池切换到新当期后，内存缓存清掉非当期旧条目
+    new_url = urls[0]
+    dr_mod._set_current_cover_urls([new_url])
+    assert set(dr_mod._cover_thumb_mem.keys()) == {new_url}
