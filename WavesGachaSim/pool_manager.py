@@ -34,6 +34,24 @@ def _beijing_now() -> datetime:
     return datetime.now(_BEIJING_TZ).replace(tzinfo=None)
 
 
+def get_active_limited_pools(pools: List[GachaPool]) -> List[GachaPool]:
+    """从卡池列表中筛出当前未过期的限定角色/武器池（当期卡池）"""
+    now = _beijing_now()
+    result: List[GachaPool] = []
+    for p in pools:
+        if p["type"] not in ("limited_char", "limited_weapon"):
+            continue
+        end_str = p.get("endTime", "")
+        if end_str:
+            try:
+                if now > datetime.strptime(end_str, "%Y-%m-%d %H:%M:%S"):
+                    continue
+            except ValueError:
+                pass
+        result.append(p)
+    return result
+
+
 def _as_str_dict(obj: object) -> Optional[Dict[str, object]]:
     if not isinstance(obj, dict):
         return None
@@ -330,7 +348,21 @@ class PoolManager:
             self._cache_date = today
             await self._save_pool_cache()
             logger.info(f"[模拟抽卡] 获取到 {len(pools)} 个限定卡池")
+            await self._prefetch_current_covers(pools)
             return pools
+
+    async def _prefetch_current_covers(self, pools: List[GachaPool]) -> None:
+        """卡池更新后预拉当期封面转 webp（已缓存的跳过，异常不影响卡池更新）"""
+        try:
+            from .draw_gacha_result import prefetch_pool_covers
+
+            active = get_active_limited_pools(pools)
+            urls = [p.get("pic", "") for p in active]
+            urls = [u for u in urls if u]
+            if urls:
+                await prefetch_pool_covers(urls)
+        except Exception as e:
+            logger.warning(f"[模拟抽卡] 当期封面预缓存异常（不影响卡池更新）: {e}")
 
     async def get_current_limited_char_pools(self) -> List[GachaPool]:
         pools = await self.fetch_current_pools()

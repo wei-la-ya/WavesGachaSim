@@ -24,7 +24,7 @@ from gsuid_core.utils.plugins_config.models import GsStrConfig  # noqa: E402
 from .gacha_help import sync_sub_help, clear_sub_help  # noqa: E402
 from .pool_types import DrawItem, GachaPool  # noqa: E402
 from .data_manager import data_manager  # noqa: E402
-from .pool_manager import pool_manager  # noqa: E402
+from .pool_manager import pool_manager, get_active_limited_pools  # noqa: E402
 from .xwuid_bridge import get_bound_game_uid  # noqa: E402
 from .gacha_service import gacha_service  # noqa: E402
 from .gacha_sim_config import GachaSimConfig  # noqa: E402
@@ -223,9 +223,13 @@ _pool_options_tasks: set[asyncio.Task[None]] = set()
 
 
 async def _update_pool_options() -> None:
-    """更新内存中的手动卡池下拉选项（不落盘、不改用户已配置的 data 值）"""
+    """后台更新手动卡池下拉选项并补查当期封面 webp 缓存（不阻塞启动）"""
+    from .draw_gacha_result import prefetch_pool_covers
+
     try:
         all_pools = await pool_manager.fetch_current_pools()
+        active_pics = [p.get("pic", "") for p in get_active_limited_pools(all_pools)]
+        await prefetch_pool_covers([u for u in active_pics if u])
         up_names = [""]
         for pool in all_pools:
             if pool.get("type") != "limited_char":

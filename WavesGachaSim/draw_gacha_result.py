@@ -482,10 +482,15 @@ def _build_pool_select_cards(
     return cards
 
 
-_COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+_COVER_LEGACY_EXTS = (".jpg", ".jpeg", ".png")
+_COVER_WEBP_EXT = ".webp"
 _COVER_MAX_BYTES = 10 * 1024 * 1024
 _COVER_CACHE_MAX_FILES = 100
 _COVER_ALLOWED_DOMAINS = ("kurobbs.com", "kurogame.com")
+_COVER_WEBP_QUALITY = 85
+
+# 同一 URL 正在下载/转换的任务，后台预拉与选池兜底共享避免重复下载
+_inflight_covers: Dict[str, asyncio.Task[Optional[Path]]] = {}
 
 
 def _is_allowed_cover_url(url: str) -> bool:
@@ -507,22 +512,71 @@ def _safe_mtime(p: Path) -> float:
         return -1.0
 
 
-@to_thread
-def _evict_pool_pics(keep_paths: set[str], cache_dir: Path) -> None:
-    """超出容量上限时按修改时间淘汰最旧封面，保留本次使用的封面"""
+def _cover_webp_path(url: str, cache_dir: Path) -> Path:
+    return cache_dir / f"{hashlib.md5(url.encode()).hexdigest()}{_COVER_WEBP_EXT}"
+
+
+def _im_to_webp_atomic(im: Image.Image, dst: Path) -> bool:
+    """把解码后的封面编码为 webp，校验后原子替换到缓存路径"""
+    tmp = dst.with_name(f"{dst.name}.{uuid.uuid4().hex}.tmp")
     try:
-        files = [p for p in cache_dir.iterdir() if p.suffix.lower() in _COVER_EXTS]
+        out = im.convert("RGBA") if "A" in im.getbands() else im.convert("RGB")
+        out.save(tmp, format="WEBP", quality=_COVER_WEBP_QUALITY, method=4)
+        with Image.open(tmp) as chk:
+            chk.verify()
+        os.replace(tmp, dst)
+        return True
+    except Exception as e:
+        logger.warning(f"[模拟抽卡] 封面转 webp 失败 {dst.name}: {e}")
+        return False
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+@to_thread
+def _convert_bytes_to_webp(data: bytes, dst: Path) -> bool:
+    try:
+        with Image.open(BytesIO(data)) as im:
+            return _im_to_webp_atomic(im, dst)
+    except Exception as e:
+        logger.warning(f"[模拟抽卡] 封面下载内容不是有效图片 {dst.name}: {e}")
+        return False
+
+
+@to_thread
+def _convert_local_to_webp(src: Path, dst: Path) -> bool:
+    try:
+        with Image.open(src) as im:
+            return _im_to_webp_atomic(im, dst)
+    except Exception as e:
+        logger.warning(f"[模拟抽卡] 本地旧封面转 webp 失败 {src.name}: {e}")
+        return False
+
+
+@to_thread
+def _cleanup_pool_pic_cache(keep_paths: set[str], cache_dir: Path) -> None:
+    """清理已转 webp 的旧格式文件，并将 webp 缓存数量控制在容量上限内"""
+    try:
+        all_files = [p for p in cache_dir.iterdir() if p.is_file()]
     except OSError:
         return
-    if len(files) <= _COVER_CACHE_MAX_FILES:
+    for p in all_files:
+        if p.suffix.lower() in _COVER_LEGACY_EXTS:
+            if p.with_suffix(_COVER_WEBP_EXT).exists():
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    webps = [p for p in all_files if p.suffix.lower() == _COVER_WEBP_EXT and p.exists()]
+    if len(webps) <= _COVER_CACHE_MAX_FILES:
         return
-    files.sort(key=_safe_mtime, reverse=True)
-    kept = 0
-    for fp in files:
-        kept += 1
-        if kept <= _COVER_CACHE_MAX_FILES:
-            continue
-        if str(fp) in keep_paths:
+    webps.sort(key=_safe_mtime, reverse=True)
+    for idx, fp in enumerate(webps):
+        if idx < _COVER_CACHE_MAX_FILES or str(fp) in keep_paths:
             continue
         try:
             fp.unlink(missing_ok=True)
@@ -530,80 +584,123 @@ def _evict_pool_pics(keep_paths: set[str], cache_dir: Path) -> None:
             logger.warning(f"[模拟抽卡] 清理过期封面缓存失败 {fp.name}: {e}")
 
 
-@to_thread
-def _save_cover_atomic(data: bytes, path: Path) -> bool:
-    """先解码校验图片有效性，再经临时文件原子替换到缓存路径"""
-    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+def _on_cover_task_done(url: str, task: asyncio.Task[Optional[Path]]) -> None:
+    if _inflight_covers.get(url) is task:
+        _inflight_covers.pop(url, None)
+    if not task.cancelled():
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(f"[模拟抽卡] 封面后台任务异常 {url}: {exc}")
+
+
+async def _fetch_cover_to_webp(url: str, dst: Path) -> Optional[Path]:
+    from .api import _get_client
+
+    if dst.exists():
+        return dst
+
+    # 同 URL 的旧格式缓存优先本地转 webp，避免重复向 CDN 下载
+    for ext in _COVER_LEGACY_EXTS:
+        legacy = dst.with_name(f"{dst.stem}{ext}")
+        if legacy.exists() and await _convert_local_to_webp(legacy, dst):
+            try:
+                legacy.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return dst
+
+    client = _get_client()
     try:
-        with Image.open(BytesIO(data)) as im:
-            im.verify()
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-        return True
+        async with client.stream("GET", url, follow_redirects=False) as resp:
+            if resp.status_code != 200:
+                logger.warning(f"[模拟抽卡] 下载封面失败 {url}: HTTP {resp.status_code}")
+                return None
+            cl = resp.headers.get("content-length", "")
+            if cl.isdigit() and int(cl) > _COVER_MAX_BYTES:
+                logger.warning(f"[模拟抽卡] 封面超过大小上限，跳过下载: {url}")
+                return None
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > _COVER_MAX_BYTES:
+                    logger.warning(f"[模拟抽卡] 封面下载超过大小上限，已中止: {url}")
+                    return None
+        if buf and await _convert_bytes_to_webp(bytes(buf), dst):
+            return dst
+        logger.warning(f"[模拟抽卡] 封面下载为空或转 webp 失败，未缓存: {url}")
+        return None
+    except (httpx.HTTPError, OSError) as e:
+        logger.warning(f"[模拟抽卡] 下载封面异常 {url}: {e}")
+        return None
+
+
+async def _ensure_cover_cached(url: str) -> Optional[Path]:
+    """确保封面已缓存为 webp：命中直接返回；未命中走统一下载/转换并按 URL 合并并发"""
+    from .pool_manager import POOL_PIC_CACHE_DIR
+
+    if not _is_allowed_cover_url(url):
+        if url.startswith(("http://", "https://")):
+            logger.warning(f"[模拟抽卡] 封面地址不在允许的 https 域名白名单内，已跳过: {url}")
+        return None
+
+    dst = _cover_webp_path(url, POOL_PIC_CACHE_DIR)
+    if dst.exists():
+        return dst
+
+    task = _inflight_covers.get(url)
+    if task is None:
+        task = asyncio.create_task(_fetch_cover_to_webp(url, dst))
+        _inflight_covers[url] = task
+        task.add_done_callback(lambda t, u=url: _on_cover_task_done(u, t))
+    try:
+        return await task
     except Exception as e:
-        logger.warning(f"[模拟抽卡] 封面数据无效 {path.name}: {e}")
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-        return False
+        logger.warning(f"[模拟抽卡] 封面缓存获取失败 {url}: {e}")
+        return None
 
 
 async def _prepare_pool_cover_files(pic_urls: List[str]) -> Dict[str, Path]:
-    from .api import _get_client
+    """选池取封面：优先命中本地 webp；未缓存时才兜底获取真实封面转 webp"""
     from .pool_manager import POOL_PIC_CACHE_DIR
 
     found: Dict[str, Path] = {}
-    missing: List[tuple[str, Path]] = []
-    for url in dict.fromkeys(pic_urls):
+    missing_urls: List[str] = []
+    for url in dict.fromkeys(u for u in pic_urls if u):
         if not _is_allowed_cover_url(url):
-            if url.startswith(("http://", "https://")):
-                logger.warning(f"[模拟抽卡] 封面地址不在允许的 https 域名白名单内，已跳过: {url}")
             continue
-        url_hash = hashlib.md5(url.encode()).hexdigest()
-        ext = Path(url.split("?", 1)[0]).suffix.lower() or ".jpg"
-        if ext not in _COVER_EXTS:
-            ext = ".jpg"
-        cache_path = POOL_PIC_CACHE_DIR / f"{url_hash}{ext}"
-        if cache_path.exists():
-            found[url] = cache_path
-            continue
-        cached = next((p for p in POOL_PIC_CACHE_DIR.glob(f"{url_hash}.*") if p.suffix.lower() in _COVER_EXTS), None)
-        if cached is not None:
+        cached = _cover_webp_path(url, POOL_PIC_CACHE_DIR)
+        if cached.exists():
             found[url] = cached
         else:
-            missing.append((url, cache_path))
+            missing_urls.append(url)
 
-    if missing:
-        sem = asyncio.Semaphore(6)
-        client = _get_client()
-
-        async def _download(url: str, path: Path) -> None:
-            async with sem:
-                try:
-                    async with client.stream("GET", url, follow_redirects=False) as resp:
-                        if resp.status_code != 200:
-                            logger.warning(f"[模拟抽卡] 下载封面失败 {url}: HTTP {resp.status_code}")
-                            return
-                        cl = resp.headers.get("content-length", "")
-                        if cl.isdigit() and int(cl) > _COVER_MAX_BYTES:
-                            logger.warning(f"[模拟抽卡] 封面超过大小上限，跳过下载: {url}")
-                            return
-                        buf = bytearray()
-                        async for chunk in resp.aiter_bytes():
-                            buf.extend(chunk)
-                            if len(buf) > _COVER_MAX_BYTES:
-                                logger.warning(f"[模拟抽卡] 封面下载超过大小上限，已中止: {url}")
-                                return
-                    if buf and await _save_cover_atomic(bytes(buf), path):
-                        found[url] = path
-                    else:
-                        logger.warning(f"[模拟抽卡] 封面下载为空或内容非有效图片，未缓存: {url}")
-                except (httpx.HTTPError, OSError) as e:
-                    logger.warning(f"[模拟抽卡] 下载封面异常 {url}: {e}")
-
-        await asyncio.gather(*(_download(u, p) for u, p in missing))
-
-    await _evict_pool_pics({str(p) for p in found.values()}, POOL_PIC_CACHE_DIR)
+    if missing_urls:
+        results = await asyncio.gather(*(_ensure_cover_cached(u) for u in missing_urls))
+        for u, p in zip(missing_urls, results):
+            if p is not None:
+                found[u] = p
     return found
+
+
+async def prefetch_pool_covers(pic_urls: List[str]) -> None:
+    """预拉封面为 webp：只补本地缺失的项，完成后清理旧格式与超量缓存"""
+    from .pool_manager import POOL_PIC_CACHE_DIR
+
+    missing_urls: List[str] = []
+    keep_paths: set[str] = set()
+    for url in dict.fromkeys(u for u in pic_urls if u and _is_allowed_cover_url(u)):
+        cached = _cover_webp_path(url, POOL_PIC_CACHE_DIR)
+        if cached.exists():
+            keep_paths.add(str(cached))
+        else:
+            missing_urls.append(url)
+            keep_paths.add(str(cached))
+
+    if missing_urls:
+        results = await asyncio.gather(*(_ensure_cover_cached(u) for u in missing_urls))
+        done_count = sum(1 for p in results if p is not None)
+        logger.info(f"[模拟抽卡] 封面预缓存完成: {done_count}/{len(missing_urls)} 张转为 webp 缓存")
+        await _cleanup_pool_pic_cache(keep_paths, POOL_PIC_CACHE_DIR)
 
 
 def _ellipsis_text(text: str, font: ImageFont.FreeTypeFont, max_width: float) -> str:
@@ -626,6 +723,7 @@ def _make_vertical_gradient(w: int, h: int, top: tuple[int, int, int], bottom: t
     return strip.resize((w, h), Image.Resampling.BILINEAR)
 
 
+@lru_cache(maxsize=8)
 def _top_rounded_mask(w: int, h: int, radius: int) -> Image.Image:
     mask = Image.new("L", (w, h), 0)
     d = ImageDraw.Draw(mask)
@@ -664,25 +762,51 @@ def _make_cover_placeholder(w: int, h: int, label: str) -> Image.Image:
     return cover
 
 
-def _load_pool_cover(pic: str, cover_files: Dict[str, Path], label: str) -> Image.Image:
-    fp = cover_files.get(pic)
-    if fp is not None and fp.exists():
-        try:
-            with Image.open(fp) as im:
-                rgb = im.convert("RGB")
+@lru_cache(maxsize=64)
+def _cover_thumb_cached(fp_str: str, mtime_ns: int) -> Optional[Image.Image]:
+    """按路径+mtime 缓存缩放后的封面小图（封面 webp 被更新替换时自动失效）"""
+    try:
+        with Image.open(fp_str) as im:
             return ImageOps.fit(
-                rgb,
+                im.convert("RGB"),
                 (_PS_COVER_W, _PS_COVER_H),
                 method=Image.Resampling.LANCZOS,
                 centering=(0.5, 0.35),
             )
-        except (OSError, ValueError) as e:
-            logger.warning(f"[模拟抽卡] 封面读取失败，已清除坏缓存等待下次重下 {fp}: {e}")
-            try:
-                fp.unlink(missing_ok=True)
-            except OSError:
-                pass
+    except (OSError, ValueError):
+        return None
+
+
+def _load_pool_cover(pic: str, cover_files: Dict[str, Path], label: str) -> Image.Image:
+    fp = cover_files.get(pic)
+    if fp is not None and fp.exists():
+        try:
+            mtime_ns = fp.stat().st_mtime_ns
+            thumb = _cover_thumb_cached(str(fp), mtime_ns)
+            if thumb is not None:
+                return thumb
+        except OSError:
+            pass
+        logger.warning(f"[模拟抽卡] 封面读取失败，等待下次更新重拉 {fp}")
+        try:
+            fp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return _make_cover_placeholder(_PS_COVER_W, _PS_COVER_H, label)
+
+
+@lru_cache(maxsize=2)
+def _card_shadow_template(selected: bool) -> Image.Image:
+    cw, ch, radius = _PS_CARD_W, _PS_CARD_H, 16
+    shadow_pad = 24
+    shadow_tile = Image.new("RGBA", (cw + shadow_pad * 2, ch + shadow_pad * 2), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow_tile)
+    sd.rounded_rectangle(
+        (shadow_pad, shadow_pad + 4, shadow_pad + cw, shadow_pad + ch + 4),
+        radius=radius,
+        fill=(128, 96, 48, 46 if selected else 28),
+    )
+    return shadow_tile.filter(ImageFilter.GaussianBlur(9))
 
 
 def _draw_pool_card(
@@ -695,17 +819,9 @@ def _draw_pool_card(
     x, y = pos
     cw, ch = _PS_CARD_W, _PS_CARD_H
     radius = 16
-
     shadow_pad = 24
-    shadow_tile = Image.new("RGBA", (cw + shadow_pad * 2, ch + shadow_pad * 2), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shadow_tile)
-    sd.rounded_rectangle(
-        (shadow_pad, shadow_pad + 4, shadow_pad + cw, shadow_pad + ch + 4),
-        radius=radius,
-        fill=(128, 96, 48, 46 if selected else 28),
-    )
-    shadow_tile = shadow_tile.filter(ImageFilter.GaussianBlur(9))
-    canvas.alpha_composite(shadow_tile, (x - shadow_pad, y - shadow_pad))
+
+    canvas.alpha_composite(_card_shadow_template(selected), (x - shadow_pad, y - shadow_pad))
 
     card_img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
     cd = ImageDraw.Draw(card_img)

@@ -45,7 +45,7 @@ git clone https://github.com/wei-la-ya/WavesGachaSim.git
 ```
 
 本插件**必装依赖 XutheringWavesUID**（已在 `pyproject.toml` 的 `[tool.gsuid] require_plugins` 中声明）：通过商店安装本插件或启动 Core 时，框架会自动补装 XWUID，并按依赖拓扑顺序先加载 XWUID 再加载本插件。
-卡池列表从 `https://wh.loping151.site`（个人维护的卡池接口，非库洛官方域名）获取；封面图来自库洛官方 CDN（`*.kurobbs.com`、`*.kurogame.com`，仅允许 https 白名单域名）。角色元素与武器类型通过 XWUID 的模型接口（`get_char_model` / `get_weapon_model`）实时查询，不读取 XWUID `data/` 下的 JSON 配置；立绘优先使用插件内置 `texture2d`，未内置的立绘/武器图标只读回退 XWUID 本地资源目录，仍无图时显示名称占位。
+卡池列表从 `https://wh.loping151.site`（个人维护的卡池接口，非库洛官方域名）获取；封面图来自库洛官方 CDN（`*.kurobbs.com`、`*.kurogame.com`，仅允许 https 白名单域名），统一转为 **webp** 缓存到 `data/WavesGachaSim/pool_pics/`。卡池更新与插件启动时会提前把当期卡池封面缓存好；选池时优先直接读本地 webp 缓存，仅个别未缓存时才兜底现场下载转 webp（极端下载失败才画占位封面）。角色元素与武器类型通过 XWUID 的模型接口（`get_char_model` / `get_weapon_model`）实时查询，不读取 XWUID `data/` 下的 JSON 配置；立绘优先使用插件内置 `texture2d`，未内置的立绘/武器图标只读回退 XWUID 本地资源目录，仍无图时显示名称占位。
 
 版本与使用范围说明：
 - 开启 `GachaSimInjectHelp`（把模拟抽卡帮助附加到 XWUID 帮助图）需要包含 commit `d58516e5` 及以上的 gsuid_core 版本；未包含该接口的 Core 会自动跳过挂载，不影响其他功能。Web 修改该开关后需重载本插件生效。
