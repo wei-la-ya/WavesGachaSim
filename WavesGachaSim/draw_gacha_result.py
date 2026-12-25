@@ -18,7 +18,6 @@ from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageFilter
 from gsuid_core.pool import to_thread
 from gsuid_core.logger import logger
 from gsuid_core.utils.fonts.fonts import core_font
-from gsuid_core.utils.image.convert import convert_img
 from gsuid_core.utils.plugins_config.gs_config import pic_gen_config
 
 from .pool_types import DrawItem, GachaPool
@@ -227,8 +226,8 @@ def _render_gacha_result_pil(
     draw_type: int,
     display_uid: str,
     pity_after: Optional[int] = None,
-) -> Image.Image:
-    """同步绘制抽卡结果图（在 Core 线程池执行），1920x1080 原生分辨率"""
+) -> bytes:
+    """同步绘制并编码抽卡结果 JPEG（在 Core 线程池单次执行），1920x1080 原生分辨率"""
     five_pities = [p for r in results if r["star"] == 5 and (p := r.get("pity_count", 0)) > 0]
 
     items: List[_RenderItem] = []
@@ -360,7 +359,11 @@ def _render_gacha_result_pil(
             anchor="rs",
         )
 
-    return canvas.convert("RGB")
+    quality_raw = pic_gen_config.get_config("PicQuality").data
+    quality = quality_raw if isinstance(quality_raw, int) else 85
+    buf = BytesIO()
+    canvas.convert("RGB").save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
 
 
 async def render_gacha_result(
@@ -386,8 +389,7 @@ async def render_gacha_result(
         图片 bytes, 或 None (渲染失败)
     """
     try:
-        img = await _render_gacha_result_pil(results, pool_name, signature_code, draw_type, display_uid, pity_after)
-        return await convert_img(img)
+        return await _render_gacha_result_pil(results, pool_name, signature_code, draw_type, display_uid, pity_after)
     except Exception as e:
         logger.error(f"[模拟抽卡] 抽卡结果 PIL 渲染失败: {e}")
         return None
